@@ -1,6 +1,13 @@
+**English** · [Русский](README.ru.md)
+
 # POSTAL 2 on PS Vita
 
 **Unofficial homebrew port · Development in progress**
+
+<p align="center">
+  <img src="docs/media/vita-icon.png" alt="PS Vita port icon" width="72"><br>
+  <img src="docs/media/vita-startup.png" alt="PS Vita port startup screen" width="680">
+</p>
 
 This project brings POSTAL 2 to PlayStation Vita using the open-source Rust engine reimplementation [P2Reimplemented](https://github.com/p2HookedDev/Postal-2-Reimplemented) as its starting point. The goal is to make the PC game playable on the handheld using data from your own copy.
 
