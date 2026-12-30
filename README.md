@@ -18,7 +18,7 @@ Game files are available in the project’s Telegram channel. [@pronitar](https:
 You need a homebrew-enabled PS Vita, VitaShell, the **required CapUnlocker plugin**, your own PC copy of POSTAL 2, and around 7 GB of free space for game data. The recommended setup is **v5100 from Steam or GOG with xPatch 3.1**.
 
 1. Install CapUnlocker and restart your PS Vita. [CapUnlocker instructions](https://github.com/GrapheneCt/CapUnlocker)
-2. Download `postal2-vita-0.1.3-public.vpk` from [the Public Beta announcement](https://t.me/postal2vita/5) and install it through VitaShell.
+2. Download `postal2-vita-0.1.3-public.vpk` from [GitHub Release v0.1.3](https://github.com/pronitar/Postal2-VitaPort/releases/tag/v0.1.3) and install it through VitaShell.
 3. Copy your game data to `ux0:data/POSTAL2Complete/`. Check that `ux0:data/POSTAL2Complete/System/Version.ini` exists.
 4. Launch the port from LiveArea.
 
