@@ -9,9 +9,9 @@
   <img src="docs/media/vita-startup.png" alt="Загрузочный экран порта POSTAL 2" width="680">
 </p>
 
-Неофициальный порт POSTAL 2 для PlayStation Vita от **pronitar**. В основе порта — **P2Reimplemented 0.5.1**, открытая реализация движка игры на Rust. Управление, радар и игровой интерфейс адаптированы под Vita. Добавленные портом меню доступны на русском и английском. [Исходный проект](https://github.com/p2HookedDev/Postal-2-Reimplemented)
+Неофициальный порт POSTAL 2 для PlayStation Vita от **@pronitar**. В основе порта — **P2Reimplemented 0.5.1**, открытая реализация движка игры на Rust. Управление, радар и игровой интерфейс адаптированы под Vita. Добавленные портом меню доступны на русском и английском. [Исходный проект](https://github.com/p2HookedDev/Postal-2-Reimplemented)
 
-Файлы игры доступны в Telegram-канале проекта. [@pronitar](https://t.me/pronitar)
+Файлы игры доступны в Telegram-канале проекта. [Postal 2 – Vita Port](https://t.me/postal2vita)
 
 ## Установка
 
