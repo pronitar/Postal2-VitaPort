@@ -1,34 +1,44 @@
 **English** · [Русский](README.ru.md)
 
-# POSTAL 2 on PS Vita
+# POSTAL 2 Vita Port
 
-**Unofficial homebrew port · Development in progress**
+**0.1.0 Public Beta**
 
 <p align="center">
-  <img src="docs/media/vita-icon.png" alt="PS Vita port icon" width="72"><br>
-  <img src="docs/media/vita-startup.png" alt="PS Vita port startup screen" width="680">
+  <img src="docs/media/vita-icon.png" alt="POSTAL 2 Vita Port icon" width="72"><br>
+  <img src="docs/media/vita-startup.png" alt="POSTAL 2 Vita Port startup screen" width="680">
 </p>
 
-This project brings POSTAL 2 to PlayStation Vita using the open-source Rust engine reimplementation [P2Reimplemented](https://github.com/p2HookedDev/Postal-2-Reimplemented) as its starting point. The goal is to make the PC game playable on the handheld using data from your own copy.
+An unofficial PlayStation Vita port of POSTAL 2 by **pronitar**, based on **P2Reimplemented 0.5.1**, an open-source reimplementation of the game's engine in Rust. The port adapts the controls, radar and HUD for PS Vita. Port-specific menus are available in English and Russian. [Upstream project](https://github.com/p2HookedDev/Postal-2-Reimplemented)
 
-## What works today
+Game files are available in the project’s Telegram channel. [@pronitar](https://t.me/pronitar)
 
-- Development builds can start the game, load maps and saves, and run in-game scenarios used to test combat and scripted events.
-- The port has Vita controls, a radar and HUD adapted for the handheld, and English and Russian labels for port-specific menu options.
-- We test frame pacing, rendering and game logic in repeatable scenarios. The documented **9.4 DEV** build was tested in **Vita3K on PC**. The last confirmed installation on a **physical PS Vita** was **8.7 DEV**.
+## Installation
 
-Full campaign compatibility is still being verified. This page documents the port’s progress. The experimental builds described here were tested separately from this repository.
+You need a homebrew-enabled PS Vita, VitaShell, the **required CapUnlocker plugin**, your own PC copy of POSTAL 2, and around 7 GB of free space for game data. The recommended setup is **v5100 from Steam or GOG with xPatch 3.1**.
 
-## What we’re working toward
+1. Install CapUnlocker and restart your PS Vita. [CapUnlocker instructions](https://github.com/GrapheneCt/CapUnlocker)
+2. Download `postal2-vita-0.1.0-public.vpk` from [Releases](../../releases) and install it through VitaShell.
+3. Copy your game data to `ux0:data/POSTAL2Complete/`. Check that `ux0:data/POSTAL2Complete/System/Version.ini` exists.
+4. Launch the port from LiveArea.
 
-- Improve frame pacing during busy scenes, combat and map transitions on real hardware.
-- Verify campaign progression, save and load behavior, and compatibility across maps.
-- Refine the Vita controls, menus and HUD, and prepare a documented setup for a public build.
+Game data is supplied by your PC copy. You can play in English or add Fulmen's Russian localization with either English or Russian voice acting.
 
-Stable 60 FPS on physical hardware is a development goal. Emulator results do not establish console performance.
+## Importing PC saves
 
-## Game files and upstream
+Copy `Save*.usa` files from the original **POSTAL 2 v5100** PC installation's `Save` folder into `ux0:data/POSTAL2Complete/Save/`. Back up your existing Vita saves first. If you use xPatch, use the same patch version on both devices.
 
-You’ll need your own PC copy of POSTAL 2. Game data is not included in this repository. For the original desktop engine, build instructions and upstream credits, see [P2Reimplemented](https://github.com/p2HookedDev/Postal-2-Reimplemented).
+## Beta status
 
-The engine source is licensed under [GPL-3.0-or-later](LICENSE). POSTAL 2 and its game content belong to their respective rights holders. This is an unofficial fan project.
+The game can start a new playthrough and load saves. Full campaign playthroughs are still being verified, and busy scenes can cause frame-rate drops.
+
+## Credits and license
+
+- Running With Scissors — POSTAL 2. [Official website](https://runningwithscissors.com/)
+- p2HookedDev — P2Reimplemented. [GitHub](https://github.com/p2HookedDev/Postal-2-Reimplemented)
+- Mr Chrzan and Man Fixan Inc. — xPatch. [Author profile](https://www.moddb.com/members/pan-szatan) · [Project on ModDB](https://www.moddb.com/mods/postal2-unofficial-patch)
+- Fulmen — Russian localization. [Steam guide](https://steamcommunity.com/sharedfiles/filedetails/?id=3219013162)
+- GrapheneCt — CapUnlocker. [GitHub](https://github.com/GrapheneCt/CapUnlocker)
+- Developer tools and libraries. [VitaSDK](https://vitasdk.org/) · [vita2d](https://github.com/xerpi/libvita2d) · [Lewton](https://github.com/RustAudio/lewton)
+
+The engine source is licensed under [GPL-3.0-or-later](LICENSE). POSTAL 2 and its game content belong to their respective rights holders.
