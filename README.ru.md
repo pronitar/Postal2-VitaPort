@@ -2,7 +2,7 @@
 
 # POSTAL 2 Vita Port
 
-**0.1.0 Public Beta**
+**0.1.3 Public Beta**
 
 <p align="center">
   <img src="docs/media/vita-icon.png" alt="Иконка порта POSTAL 2" width="72"><br>
@@ -18,7 +18,7 @@
 Понадобятся PS Vita с поддержкой homebrew, VitaShell, **обязательный плагин CapUnlocker**, собственная ПК-копия POSTAL 2 и около 7 ГБ свободного места для игровых данных. Рекомендуемая конфигурация — **v5100 из Steam или GOG с xPatch 3.1**.
 
 1. Установите CapUnlocker и перезагрузите PS Vita. [Инструкция по CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)
-2. Скачайте `postal2-vita-0.1.0-public.vpk` из раздела [Releases](../../releases) и установите через VitaShell.
+2. Скачайте `postal2-vita-0.1.3-public.vpk` из [публикации Public Beta](https://t.me/postal2vita/5) и установите через VitaShell.
 3. Скопируйте игровые данные в `ux0:data/POSTAL2Complete/`. Проверьте, что файл `ux0:data/POSTAL2Complete/System/Version.ini` находится по этому пути.
 4. Запустите порт с главного экрана Vita.
 
@@ -26,7 +26,9 @@
 
 ## Перенос сохранений с ПК
 
-Скопируйте файлы `Save*.usa` из папки `Save` оригинальной ПК-версии **POSTAL 2 v5100** в `ux0:data/POSTAL2Complete/Save/`. Перед переносом сделайте резервную копию сохранений на Vita. Если используете xPatch, установите ту же версию патча на обоих устройствах.
+Скопируйте файлы `Save*.usa` из папки `Save` оригинальной ПК-версии **POSTAL 2 v5100** в `ux0:data/POSTAL2Complete/Save/`. Перед переносом сделайте резервную копию сохранений на Vita. Сохранения POSTAL 2 с xPatch и без xPatch несовместимы друг с другом. При переносе используйте одинаковые игровые файлы на ПК и PS Vita. Если установлен xPatch, его версия тоже должна совпадать.
+
+Инструкция по сборке доступна в [каталоге исходников порта](vita/README.md).
 
 ## Состояние беты
 

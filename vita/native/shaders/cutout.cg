@@ -1,0 +1,7 @@
+float4 main(float2 vTexcoord : TEXCOORD0, uniform sampler2D tex, uniform float4 uTintColor)
+{
+    float4 c = tex2D(tex, vTexcoord);
+    if (c.a < 0.5)
+        discard;
+    return float4(c.rgb * uTintColor.rgb, 1.0);
+}

@@ -1,0 +1,11 @@
+[package]
+name = "p2-physics"
+version = "0.5.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+p2-math = { path = "../map-loader-3.0/crates/p2-math" }
+rapier3d = "0.36"
+thiserror = "2"
+rustc-hash = "2"

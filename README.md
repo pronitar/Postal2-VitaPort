@@ -2,7 +2,7 @@
 
 # POSTAL 2 Vita Port
 
-**0.1.0 Public Beta**
+**0.1.3 Public Beta**
 
 <p align="center">
   <img src="docs/media/vita-icon.png" alt="POSTAL 2 Vita Port icon" width="72"><br>
@@ -18,7 +18,7 @@ Game files are available in the project’s Telegram channel. [@pronitar](https:
 You need a homebrew-enabled PS Vita, VitaShell, the **required CapUnlocker plugin**, your own PC copy of POSTAL 2, and around 7 GB of free space for game data. The recommended setup is **v5100 from Steam or GOG with xPatch 3.1**.
 
 1. Install CapUnlocker and restart your PS Vita. [CapUnlocker instructions](https://github.com/GrapheneCt/CapUnlocker)
-2. Download `postal2-vita-0.1.0-public.vpk` from [Releases](../../releases) and install it through VitaShell.
+2. Download `postal2-vita-0.1.3-public.vpk` from [the Public Beta announcement](https://t.me/postal2vita/5) and install it through VitaShell.
 3. Copy your game data to `ux0:data/POSTAL2Complete/`. Check that `ux0:data/POSTAL2Complete/System/Version.ini` exists.
 4. Launch the port from LiveArea.
 
@@ -26,7 +26,9 @@ Game data is supplied by your PC copy. You can play in English or add Fulmen's R
 
 ## Importing PC saves
 
-Copy `Save*.usa` files from the original **POSTAL 2 v5100** PC installation's `Save` folder into `ux0:data/POSTAL2Complete/Save/`. Back up your existing Vita saves first. If you use xPatch, use the same patch version on both devices.
+Copy `Save*.usa` files from the original **POSTAL 2 v5100** PC installation's `Save` folder into `ux0:data/POSTAL2Complete/Save/`. Back up your existing Vita saves first. Saves from POSTAL 2 with xPatch and without xPatch are incompatible. Use matching game files on PC and PS Vita, including the same xPatch version if installed.
+
+See the [Vita source directory](vita/README.md) for build instructions.
 
 ## Beta status
 

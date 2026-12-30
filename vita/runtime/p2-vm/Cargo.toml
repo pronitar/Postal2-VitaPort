@@ -1,0 +1,18 @@
+[package]
+name = "p2-vm"
+version = "0.5.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+p2-assets = { path = "../map-loader-3.0/crates/p2-assets" }
+p2-collision = { path = "../map-loader-3.0/crates/p2-collision" }
+p2-math = { path = "../map-loader-3.0/crates/p2-math" }
+p2-package = { path = "../map-loader-3.0/crates/p2-package" }
+p2-physics = { path = "../p2-physics" }
+p2-script = { path = "../map-loader-3.0/crates/p2-script" }
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive", "rc"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rustc-hash = "2"
