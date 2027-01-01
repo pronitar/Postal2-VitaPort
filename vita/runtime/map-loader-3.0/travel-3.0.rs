@@ -135,7 +135,8 @@ fn dev_prepare29(s:&mut Session,url:&TravelUrl)->RunResult<TravelUrl>{
     s.vm.event(info,"SendPlayerTo",[
         Value::Object(Some(s.player)),Value::Str(clean.text().into()),Value::Bool(false)
     ])?;
-    let sent=TravelUrl::parse(&s.take_travel().ok_or("DEV: no travel from SendPlayerTo")?);
+    let departure020=s.camera()?;
+    let sent=TravelUrl::parse(&s.take_travel(departure020).ok_or("DEV: no travel from SendPlayerTo")?);
     if !sent.map.eq_ignore_ascii_case(&clean.map){
         return Err("DEV: destination unexpectedly changed".into());
     }

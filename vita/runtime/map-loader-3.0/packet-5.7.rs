@@ -6,6 +6,7 @@ pub(super) struct Packet53d {
     pages: Vec<Vec<u8>>,
     payload: usize,
     mesh: Faces56,
+    terrain0112: Option<TerrainRead0112>,
 }
 impl Write for Packet53d {
     fn write(&mut self, mut src:&[u8])->std::io::Result<usize>{
@@ -55,10 +56,12 @@ fn interleave53d(t:&mut Triangle){
     t.xyz=[a,[p[0],p[1],b[0]],[b[1],b[2],q[0]]];
     t.uv=[[q[1],c[0]],[c[1],c[2]],r];
 }
-pub(super) fn packet53d(root:&Path,pl:bool,map:&str,vita:bool)->Result500<(Packet53d,SceneStats)>{
+pub(super) fn packet53d(root:&Path,pl:bool,map:&str,vita:bool,key:Option<&crate::cache514::Key>)->Result500<(Packet53d,SceneStats)>{
     let mut packet=Packet53d::default();
     let mut mesh=Faces56::default();
-    let stats=build500(root,pl,map,vita,&mut packet,true,None,Some(&mut mesh))?;
+    let terrain=key.and_then(|key|TerrainWrite0112::new(key.terrain0112()).ok());
+    let stats=build500(root,pl,map,vita,&mut packet,true,None,Some(&mut mesh),terrain)?;
+    packet.terrain0112=key.and_then(|key|TerrainRead0112::open(key.terrain0112()));
     packet.mesh=mesh;
     report_line!("PACK53d map={map} pages={} mesh_capacity={} resident={} page_size={PAGE53D}",
         packet.pages.len(),packet.mesh.capacity(),packet.pages.len()*PAGE53D+packet.mesh.capacity()*64);

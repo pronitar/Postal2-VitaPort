@@ -37,6 +37,22 @@ impl Sight95 {
         self.level=None;self.rejected=None;
         self.dirty=[0;8];self.waiting=[0;8];self.players=[0;8];
     }
+    fn position(&self, id: ObjectId) -> Option<usize> {
+        usize::from(*self.positions.get(id.0 as usize)?).checked_sub(1)
+    }
+
+    fn next_watcher(&self, start: usize, player: bool) -> Option<usize> {
+        let masks = if player { &self.waiting } else { &self.players };
+        let first = start / 32;
+        for (word, &mask) in masks[..self.nodes.len().div_ceil(32)].iter().enumerate().skip(first) {
+            let mask = if word == first { mask & (u32::MAX << (start % 32)) } else { mask };
+            if mask != 0 {
+                return Some(word * 32 + mask.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
     fn mark(&mut self,i:usize,waiting:bool,player:bool) {
         let word=i>>5;
         let bit=1u32<<(i&31);
@@ -103,23 +119,7 @@ impl<L:LoaderRef> Vm<L> {
         }
         true
     }
-    fn sight_prefix95(&mut self,head:Option<ObjectId>,player:bool)->usize {
-        
-        let Some(first)=head else{return 0};
-        if self.diagnostics.count_work || !self.sight_refresh95(first){return 0}
-        let index=&mut self.store.objects.sight95;
-        let masks=if player {&index.waiting}else{&index.players};
-        let mut skipped=index.nodes.len();
-        for (k,&mask) in masks[..skipped.div_ceil(32)].iter().enumerate(){
-            if mask!=0 {
-                skipped=k*32+mask.trailing_zeros() as usize;
-                break;
-            }
-        }
-        
-        skipped
-    }
-    
+
 }
 
 
@@ -485,18 +485,21 @@ impl<L: LoaderRef> Vm<L> {
         if self.sight_paused() || self.store.flag_of(controller, Prop::bStasis) {
             return Ok(());
         }
-        if self.store.float_of(controller, Prop::SightCounter) < 0.0 {
+        let mut counter = self.store.float_of(controller, Prop::SightCounter);
+        if counter < 0.0 {
             let gain = if self.is_probing(controller, EProbe::EnemyNotVisible as u32)? {
                 self.check_enemy_visible(controller)?;
+                // This event can set SightCounter through script or an alias.
+                counter = self.store.float_of(controller, Prop::SightCounter);
                 SIGHT_CHECK_SECONDS
             } else {
                 SIGHT_IDLE_SECONDS
             };
-            let counter = self.store.float_of(controller, Prop::SightCounter) + gain;
-            self.store.set(controller, Prop::SightCounter, Value::Float(counter));
+            self.store.set(controller, Prop::SightCounter, Value::Float(counter + gain));
+            // Preserve the storage conversion for custom property layouts.
+            counter = self.store.float_of(controller, Prop::SightCounter);
         }
-        let counter = self.store.float_of(controller, Prop::SightCounter) - delta;
-        self.store.set(controller, Prop::SightCounter, Value::Float(counter));
+        self.store.set(controller, Prop::SightCounter, Value::Float(counter - delta));
         if self.store.is_deleted(controller) {
             return Ok(());
         }
@@ -557,42 +560,88 @@ impl<L: LoaderRef> Vm<L> {
 
     fn show_self(&mut self, controller: ObjectId) -> Result<(), Error> {
         if self.dev_unseen410 && self.player() == Some(controller) { return Ok(()); }
-        let mut next = self.level.and_then(|level| self.store.object_of(level, Prop::ControllerList));
+        self.walk_sight(controller, Self::notify_sight_observer)
+    }
+
+    fn sight_head(&self) -> Option<ObjectId> {
+        self.level.and_then(|level| self.store.object_of(level, Prop::ControllerList))
+    }
+
+    // The observer returns true whenever script may have changed the chain
+    // or its filters. Native visibility changes only LOS and stimulus fields.
+    fn walk_sight(
+        &mut self,
+        controller: ObjectId,
+        mut notify: impl FnMut(&mut Self, ObjectId, ObjectId, bool) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let mut next = self.sight_head();
         let mut player = self.store.flag_of(controller, Prop::bIsPlayer);
-        let skipped95=self.sight_prefix95(next,player);
-        if skipped95!=0 {
-            next=self.store.objects.sight95.nodes.get(skipped95).copied();
-            if next.is_none(){return Ok(())}
-        }
-        for _ in skipped95..MAX_CONTROLLERS {
-            let Some(other) = next else { break };
+        let mut visited = 0;
+        let mut indexed = !self.diagnostics.count_work
+            && next.is_some_and(|head| self.sight_refresh95(head));
+        while let Some(current) = next {
+            if visited == MAX_CONTROLLERS { break; }
+            if indexed {
+                let sight = &self.store.objects.sight95;
+                if let Some(start) = sight.position(current) {
+                    let Some(index) = sight.next_watcher(start, player) else { break };
+                    visited += index - start + 1;
+                    if visited > MAX_CONTROLLERS { break; }
+                    let other = sight.nodes[index];
+                    if other != controller && notify(self, controller, other, player)? {
+                        player = self.store.flag_of(controller, Prop::bIsPlayer);
+                        // Continue from the current observer's live successor.
+                        // The callback can detach that observer from the head,
+                        // or run a nested sight pass that changes the index.
+                        next = self.store.object_of(other, Prop::nextController);
+                        indexed = visited < MAX_CONTROLLERS && next.is_some()
+                            && self.sight_head().is_some_and(|head| self.sight_refresh95(head));
+                    } else {
+                        next = self.store.objects.sight95.nodes.get(index + 1).copied();
+                    }
+                    continue;
+                }
+                indexed = false;
+            }
+
+            visited += 1;
             if !player {
-                if let Some(link) = self.store.object(other).nonplayer_link48 {
+                if let Some(link) = self.store.object(current).nonplayer_link48 {
                     next = Some(ObjectId(u32::from(link.get() - 1)));
                     continue;
                 }
-                if !self.store.flag_of(other, Prop::bIsPlayer) {
-                    next = self.store.object_of(other, Prop::nextController);
-                    self.store.objects[other.0 as usize].nonplayer_link48 = next
+                if !self.store.flag_of(current, Prop::bIsPlayer) {
+                    next = self.store.object_of(current, Prop::nextController);
+                    self.store.objects[current.0 as usize].nonplayer_link48 = next
                         .and_then(|id| u16::try_from(id.0).ok())
                         .and_then(|id| id.checked_add(1))
                         .and_then(std::num::NonZeroU16::new);
                     continue;
                 }
             }
-            if other != controller && self.store.float_of(other, Prop::SightCounter) < 0.0 {
-                let (probe, event) = if player { (EProbe::SeePlayer, crate::states::Event::SeePlayer) } else { (EProbe::SeeMonster, crate::states::Event::SeeMonster) };
-                if self.is_probing(other, probe as u32)?
-                    && let Some(pawn) = self.store.object_of(controller, Prop::Pawn)
-                    && self.see_pawn(other, pawn, SightCheck::Periodic)
-                {
-                    self.event(other, event, [Value::Object(Some(pawn))])?;
-                    player = self.store.flag_of(controller, Prop::bIsPlayer);
-                }
+            if current != controller && self.store.float_of(current, Prop::SightCounter) < 0.0
+                && notify(self, controller, current, player)?
+            {
+                player = self.store.flag_of(controller, Prop::bIsPlayer);
             }
-            next = self.store.object_of(other, Prop::nextController);
+            next = self.store.object_of(current, Prop::nextController);
         }
         Ok(())
+    }
+
+    fn notify_sight_observer(
+        &mut self, controller: ObjectId, other: ObjectId, player: bool,
+    ) -> Result<bool, Error> {
+        let (probe, event) = if player { (EProbe::SeePlayer, crate::states::Event::SeePlayer) }
+            else { (EProbe::SeeMonster, crate::states::Event::SeeMonster) };
+        if self.is_probing(other, probe as u32)?
+            && let Some(pawn) = self.store.object_of(controller, Prop::Pawn)
+            && self.see_pawn(other, pawn, SightCheck::Periodic)
+        {
+            self.event(other, event, [Value::Object(Some(pawn))])?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(crate) fn is_player(&self, pawn: ObjectId) -> bool {

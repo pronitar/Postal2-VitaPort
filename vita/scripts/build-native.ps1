@@ -27,15 +27,17 @@ function Compile-Object([string]$SourcePath, [string]$ObjectName, [string[]]$Fla
 }
 
 $publicFlags = @('-DP2_DEV29=0') + $warnings + $includes
-Compile-Object (Join-Path $platform 'scene-5.0.c') 'scene-0.1.3.o' $publicFlags
-Compile-Object (Join-Path $platform 'vita2d_texture.c') 'vita2d_texture-0.1.3.o' $publicFlags
-Compile-Object (Join-Path $platform 'audio-4.16.c') 'audio-0.1.3.o' @('-Werror=implicit-function-declaration')
-Compile-Object (Join-Path $platform 'runtime-console-5.0.c') 'console-0.1.3.o' $publicFlags
+Compile-Object (Join-Path $platform 'scene-5.0.c') 'scene-0.2.0.o' $publicFlags
+Compile-Object (Join-Path $platform 'vita2d_texture.c') 'vita2d_texture-0.2.0.o' $publicFlags
+Compile-Object (Join-Path $platform 'audio-4.16.c') 'audio-0.2.0.o' $publicFlags
+Compile-Object (Join-Path $platform 'utils-4.19.c') 'utils-4.19-0.2.0.o' $publicFlags
+Compile-Object (Join-Path $platform 'vita2d-2.5.c') 'vita2d-2.5-0.2.0.o' $publicFlags
+Compile-Object (Join-Path $platform 'runtime-console-5.0.c') 'console-0.2.0.o' $publicFlags
 Compile-Object (Join-Path $platform 'native-threads-5.18c.c') 'native-threads.o' @('-Wall', '-Werror')
 
 # These support objects retain the original libvita2d and directory build flags.
 $supportFlags = @('-DP2_DEV29=1') + $warnings + $includes
-foreach ($name in 'directory-5.3b', 'vita2d-2.5', 'vita2d_draw', 'utils-4.19') {
+foreach ($name in 'directory-5.3b', 'vita2d_draw') {
     Compile-Object (Join-Path $platform "$name.c") "$name.o" $supportFlags
 }
 Compile-Object (Join-Path $common 'debugScreen.c') 'debugScreen.o' $supportFlags

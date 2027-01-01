@@ -22,20 +22,39 @@ fn cube57(faces:&[Vec<[u8;4]>],edge:usize)->Vec<[u8;4]>{
     dst
 }
 fn evaluate57(l:&Loader,owner:PackageId,reference:i32,depth:u8)->Option<Surface57>{
-    if depth>10||reference==0{return None}
+    let mut remaining=64;
+    evaluate_nodes016(l,owner,reference,depth,&mut remaining)
+}
+fn evaluate_nodes016(l:&Loader,owner:PackageId,reference:i32,depth:u8,remaining:&mut usize)->Option<Surface57>{
+    if depth>10||reference==0||*remaining==0{return None}
+    *remaining-=1;
     let (id,index)=l.loaded_export(owner,reference)?;
     let obj=source(l,id);
     let p=obj.package;
     let e=&p.exports[index];
     let kind=p2_script::class_name(p,e);
-    let sub=|r|evaluate57(l,id,r,depth+1);
+    let mut sub=|r|evaluate_nodes016(l,id,r,depth+1,remaining);
     let mut objects=Objects::new(l);
     if kind.eq_ignore_ascii_case("Combiner"){
         let c=read_combiner(&mut objects,obj,index).ok()?;
         let mut a=sub(c.material1)?;
         let b=sub(c.material2)?;
-        let mask=if c.mask==0{None}else{Some(sub(c.mask)?)};
-        for (i,d) in a.pix.iter_mut().enumerate(){ *d=c.ops.texel(*d,b.pix[i],mask.as_ref().map(|m|m.pix[i])); }
+        let other_mask;
+        let mask = match c.mask {
+            0 => None,
+            r if r == c.material1 || r == c.material2 => None,
+            r => {
+                other_mask = sub(r)?;
+                Some(&other_mask.pix)
+            }
+        };
+        let mask_a = c.mask != 0 && c.mask == c.material1;
+        let mask_b = c.mask != 0 && c.mask == c.material2;
+        for (i, dst) in a.pix.iter_mut().enumerate() {
+            let other = b.pix[i];
+            let mask_texel = if mask_a { Some(*dst) } else if mask_b { Some(other) } else { mask.map(|m| m[i]) };
+            *dst = c.ops.texel(*dst, other, mask_texel);
+        }
         a.alpha=a.pix.iter().any(|d|d[3]!=255)&&a.pix.iter().any(|d|d[3]>0);
         a.env|=b.env;
         return Some(a)
@@ -55,6 +74,26 @@ fn evaluate57(l:&Loader,owner:PackageId,reference:i32,depth:u8)->Option<Surface5
             a.alpha=true;
         }
         return Some(a)
+    }
+    match kind.to_ascii_lowercase().as_str() {
+        "texpanner" | "texrotator" | "texoscillator" | "texscaler" | "texcoordsource" |
+        "texmodifier" | "texmatrix" | "modifier" | "mattypemodifier" => {
+            let o = objects.read(obj, index).ok()?;
+            return sub(o.object_in("Material", p)?);
+        }
+        "colormodifier" => {
+            let o = objects.read(obj, index).ok()?;
+            let color = o.color("Color");
+            let mut input = sub(o.object_in("Material", p)?)?;
+            for px in &mut input.pix {
+                for (component, tint) in px.iter_mut().zip(color) {
+                    *component = ((u16::from(*component) * u16::from(tint) + 127) / 255) as u8;
+                }
+            }
+            input.alpha |= o.bool("AlphaBlend");
+            return Some(input);
+        }
+        _ => {}
     }
     let mut state=RenderState::default();
     match base_texture(&mut objects,obj,index as i32+1,&mut state).ok()?{
@@ -77,19 +116,84 @@ fn evaluate57(l:&Loader,owner:PackageId,reference:i32,depth:u8)->Option<Surface5
         BaseTexture::None=>None
     }
 }
+// The supported one-input combiner adds no second alpha. Resolve its
+// original texture and UV motion without flattening its ColorModifier.
+struct PannedAlpha020 {
+    image: (PackageId, usize),
+    alpha: Vec<u8>,
+    color: [u8; 4],
+    speed: [f32; 2],
+}
+
+fn panned_alpha020(l: &Loader, owner: PackageId, reference: i32) -> Option<PannedAlpha020> {
+    let node = |owner, reference, kind: &str| {
+        let (id, index) = l.loaded_export(owner, reference)?;
+        let src = source(l, id);
+        p2_script::class_name(src.package, &src.package.exports[index])
+            .eq_ignore_ascii_case(kind).then_some((id, index, src))
+    };
+    let (id, index, tint_src) = node(owner, reference, "ColorModifier")?;
+    let mut objects = Objects::new(l);
+    let tint = objects.read(tint_src, index).ok()?;
+    let color = tint.color("Color");
+    let (id, index, shader_src) = node(id, tint.object_in("Material", tint_src.package)?, "Shader")?;
+    let shader = objects.read(shader_src, index).ok()?;
+    let diffuse = shader.object_in("Diffuse", shader_src.package)?;
+    if shader.byte("OutputBlending") != 0 || shader.object_in("Opacity", shader_src.package) != Some(diffuse)
+        || ["SelfIllumination", "Specular", "Detail"].into_iter()
+            .any(|property| shader.object_in(property, shader_src.package).unwrap_or(0) != 0) {
+        return None;
+    }
+    let (id, index, combiner_src) = node(id, diffuse, "Combiner")?;
+    let c = read_combiner(&mut objects, combiner_src, index).ok()?;
+    if c.material2 != 0 || c.mask != 0 || c.ops.color != ColorOperation::Material1
+        || c.ops.alpha != AlphaOperation::Add || c.ops.invert_mask || c.ops.modulate != 1 {
+        return None;
+    }
+    let (id, index, pan_src) = node(id, c.material1, "TexPanner")?;
+    let pan = objects.read(pan_src, index).ok()?;
+    let (texture, export, _) = node(id, pan.object_in("Material", pan_src.package)?, "Texture")?;
+    let mut state = RenderState::default();
+    base_texture(&mut objects, pan_src, index as i32 + 1, &mut state).ok()?;
+    let [UvModifier::Panner { direction, rate }] = state.uv.as_slice() else { return None };
+    let speed = direction.map(|d| d * *rate);
+    if state.uv_stream.is_some_and(|stream| stream != 0) || speed == [0., 0.]
+        || speed.iter().any(|v| !v.is_finite() || v.abs() > 1024.) {
+        return None;
+    }
+    let (w, h, rgba) = super::ui500::pixels(l, texture, export).ok()?;
+    if (w, h) != (128, 128) || rgba.len() != 128 * 128
+        || rgba.iter().any(|p| p[..3] != [255; 3])
+        || !rgba.iter().any(|p| p[3] > 0) || !rgba.iter().any(|p| p[3] < 255) {
+        return None;
+    }
+    let alpha = rgba.into_iter().map(|p| p[3]).collect();
+    Some(PannedAlpha020 { image: (texture, export), alpha, color, speed })
+}
+
 impl Atlas{
     fn special57(&mut self,l:&Loader,id:PackageId,r:i32)->Option<Material>{
-        if !self.scene54||r==0{return None}
+        self.install_surface57(l, id, r, None)
+    }
+    fn install_surface57(&mut self,l:&Loader,id:PackageId,r:i32,alpha:Option<bool>)->Option<Material>{
+        if !self.scene54 || r==0 || self.pixels.len()>=MAX_TEXTURES{return None}
         let (o,i)=l.loaded_export(id,r)?;
-        if let Some(&m)=self.unique.get(&(o,i as i32+1)){return Some(m)}
-        let s=evaluate57(l,id,r,0)?;
+        if let Some(&m)=self.unique.get(&(o,i as i32+1,false)){return Some(m)}
+        let mut s=evaluate57(l,id,r,0)?;
+        // Combiner output alpha is separate from the render state. An opaque
+        // BSP surface must keep its RGB even if its alpha operation is zero.
+        if let Some(use_alpha)=alpha{s.alpha=use_alpha;}
+        if alpha==Some(false) && !s.env && self.flow016.len()<4
+            && let Some(data)=flow016(l,id,r){
+            self.flow016.insert(self.pixels.len(),data);
+        }
         let pos=self.pixels.len();
         let mut tile=s.pix.into_flattened();
         if self.compact{if s.alpha{pack_cutout54(&mut tile)}else{pack_tile53d(&mut tile)}}
         self.pixels.push(tile);
         self.surface57.insert(pos,(s.alpha,s.env));
         let m=Material{id:pos as u32,width:s.w as f32,height:s.h as f32};
-        self.unique.insert((o,i as i32+1),m);
+        self.unique.insert((o,i as i32+1,false),m);
         report_line!("SURFACE57 {}.{} alpha={} reflection={}",l.package(o).name,l.package(o).package.object_name(i as i32+1).unwrap_or("?"),s.alpha,s.env);
         Some(m)
     }

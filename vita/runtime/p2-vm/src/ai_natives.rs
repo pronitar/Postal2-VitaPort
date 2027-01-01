@@ -71,14 +71,16 @@ impl<L: LoaderRef> Vm<L> {
                 return false;
             }
         }
-        let facing = offset.safe_normal().dot(self.store.rotator_of(controller, Prop::Rotation).vector());
+        let direction = self.store.rotator_of(controller, Prop::Rotation).vector();
+        let facing = offset.safe_normal().dot(direction);
         self.store.set(controller, Prop::Stimulus, Value::Float(facing));
-        if facing < self.store.float_of(pawn, Prop::PeripheralVision) {
+        let peripheral_vision = self.store.float_of(pawn, Prop::PeripheralVision);
+        if facing < peripheral_vision {
             return false;
         }
         if check == SightCheck::Periodic && self.rng.frand() * distance_squared > reach_squared * 0.01 {
             let flat = Vector::new(offset.x, offset.y, offset.z * 2.0);
-            if flat.safe_normal().dot(self.store.rotator_of(controller, Prop::Rotation).vector()) < self.store.float_of(pawn, Prop::PeripheralVision) {
+            if flat.safe_normal().dot(direction) < peripheral_vision {
                 return false;
             }
             let rise = offset[2].abs();

@@ -14,9 +14,119 @@ fn earliest(a: &(Option<ObjectId>, Hit), b: &(Option<ObjectId>, Hit)) -> std::cm
     a.1.time.total_cmp(&b.1.time)
 }
 
+fn pc_zone_radius020(hops: u8) -> f32 {
+    if hops == u8::MAX { return 0.0; }
+    let hops = i32::from(hops);
+    0.85f64.powi(hops * hops) as f32
+}
+
+// ULevel builds a directed distance table from the authored Zone.Connectivity.
+// Invalid metadata has no table. A valid but disconnected pair has distance 255.
+fn pc_zone_paths020(zones: &[[u64; 4]]) -> Vec<u8> {
+    let count = zones.len();
+    if count == 0 || count > 256 || zones.iter().enumerate()
+        .any(|(i, z)| z[i / 64] & (1u64 << (i % 64)) == 0) {
+        return Vec::new();
+    }
+    let mut paths = vec![u8::MAX; count * count];
+    let mut queue = Vec::with_capacity(count);
+    for (from, row) in paths.chunks_exact_mut(count).enumerate() {
+        row[from] = 0;
+        queue.clear();
+        queue.push(from);
+        let mut head = 0;
+        while head < queue.len() {
+            let here = queue[head];
+            head += 1;
+            let step = row[here].saturating_add(1);
+            for (word, &mask) in zones[here].iter().enumerate() {
+                let mut bits = mask;
+                while bits != 0 {
+                    let next = 64 * word + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if next >= count { return Vec::new(); }
+                    if step < row[next] {
+                        row[next] = step;
+                        queue.push(next);
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
 impl<L: LoaderRef> Vm<L> {
+    // CheckHearSound passes CanHearSound before ClientHearSound (PC 5100).
+    // Include SLOT_Talk outside Matinee so a camera cut cannot leak a remote conversation.
+    pub(crate) fn cinematic_hears_npc020(&self, sound: &crate::PlayedSound) -> bool {
+        const SLOT_TALK: u8 = 5;
+        if self.scene76.is_none() && sound.slot != SLOT_TALK { return true; }
+        let Some(actor) = sound.actor.filter(|&actor| {
+            sound.attenuate && !sound.max_priority && !self.store.is_deleted(actor)
+                && self.store.is_a(actor, crate::Kind::Pawn) && !self.is_player(actor)
+        }) else { return true };
+        let Some(player) = self.player() else { return true };
+        let ear = if let Some(scene) = self.scene76 {
+            if self.store.is_deleted(scene) || !self.store.flag_of(scene, Prop::bIsRunning)
+                || self.store.object_of(scene, Prop::OldPawn) == Some(actor)
+                || self.store.object_of(scene, Prop::Viewer) != Some(player) {
+                return true;
+            }
+            self.store.location(player)
+        } else {
+            let Some(pawn) = self.store.object_of(player, Prop::Pawn) else { return true };
+            if pawn == actor || self.store.is_deleted(pawn)
+                || self.store.object_of(player, Prop::ViewTarget).is_some_and(|v| v != pawn && v != player) {
+                return true;
+            }
+            let at = self.store.location(pawn);
+            Vector::new(at[0], at[1], at[2] + self.store.float_of(pawn, Prop::EyeHeight))
+        };
+        let Some(model) = self.world.model.as_ref() else { return true };
+        let source = sound.location.unwrap_or_else(|| self.store.location(actor));
+        if sound.occlusion == crate::ESoundOcclusion::None { return true; }
+        let distance_squared = (source - ear).size_squared();
+        let limit = sound.radius * 100.0;
+        if !(limit > 0.0 && distance_squared.is_finite()) {
+            return true;
+        }
+        if distance_squared >= limit * limit {
+            return false;
+        }
+        // No BSP trace is needed within the same zone or inside the occluded radius.
+        let from = usize::from(p2_collision::point_zone(model, ear));
+        let to = usize::from(p2_collision::point_zone(model, source));
+        let count = model.zones.len();
+        if from == 0 || to == 0 || from == to || from >= count || to >= count {
+            return true;
+        }
+        let paths = self.world.hearing_zone_hops020.get_or_init(|| {
+            pc_zone_paths020(&model.zones.iter().map(|z| z.connectivity).collect::<Vec<_>>())
+        });
+        let Some(&hops) = paths.get(from * count + to) else { return true };
+        let limit = limit * pc_zone_radius020(hops);
+        distance_squared < limit * limit || !self.sound_blocked(ear, source, sound.occlusion)
+    }
+
     pub(crate) fn clear_bsp42(&self, start: Vector, end: Vector) -> bool {
         self.world.model.as_ref().is_none_or(|model| line_check(model, start, end).is_none())
+    }
+
+    pub fn sound_blocked(&self, start: Vector, end: Vector, mode: crate::ESoundOcclusion) -> bool {
+        use crate::ESoundOcclusion::{All, Bsp, Default, None, StaticMeshes};
+        match mode {
+            None => false,
+            Default | Bsp => !self.clear_bsp42(start, end),
+            StaticMeshes | All => {
+                if mode == All && !self.clear_bsp42(start, end) {
+                    return true;
+                }
+                self.world.line_grid.with_near(start, end, 0.0, |near| {
+                    mesh_line_check(near.iter().map(|&i| &*self.world.lines[i].shape), start, end).is_some()
+                })
+            }
+        }
     }
 
     pub fn trace_world(&self, start: Vector, end: Vector, extent: Vector) -> Option<Hit> {
@@ -29,6 +139,10 @@ impl<L: LoaderRef> Vm<L> {
             return bsp.into_iter().chain(self.trace_boxes(start, end, extent)).min_by(earliest);
         }
         self.world_line94::<false>(start, end, self.bsp_line94(start, end))
+    }
+
+    pub(crate) fn solid_at020(&self, at: Vector) -> Option<bool> {
+        self.world.model.as_ref().map(|model| p2_collision::point_solid(model, at))
     }
 
     pub(crate) fn bsp_line94(&self, start: Vector, end: Vector) -> Option<Hit> {

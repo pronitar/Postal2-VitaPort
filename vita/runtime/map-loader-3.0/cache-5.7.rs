@@ -31,8 +31,9 @@ fn decode63(s:&mut Session,bank:usize,mesh:ObjectId,hash:u32,variant:&str,pool:&
     if !s.vm.store.object(mesh).path.eq_ignore_ascii_case(&path){return None}
     let root=super::retail422::packages(&s.root,false);
     let mut batch=batch500(&root,&path,index,&mut s.vm,bank,mesh,variant,pool)?;
-    batch.bytes=s.vm.view_bytes56(mesh)?+batch.pixels.len()*2
+    batch.bytes=s.vm.view_bytes56(mesh)?+batch.pixels.capacity()*2+size_of_val(&batch.sizes018)
         +batch.rig.model.uv.len()*20+batch.rig.inv.len()*48
+        +batch.rig.vertex_wedges020.capacity()*size_of::<u16>()
         +batch.rig.model.parts.iter().map(|(_,i)|i.capacity()*2).sum::<usize>();
     Some(batch)
 }
@@ -61,7 +62,7 @@ fn park56(s:&mut Session,bank:usize,slot:&mut Option<Batch55>,mesh:ObjectId,hash
         entry.wedges=std::mem::take(&mut active.wedges);
         entry.vertices=std::mem::take(&mut active.vertices);
         entry.vertices.clear();
-        entry.vertices.reserve(entry.total);
+        entry.vertices.reserve(entry.rig.vertex_wedges020.len());
     }
     if let Some(old)=slot.replace(entry){cache.push(old);}
     let mut pins=vec![mesh];
@@ -73,7 +74,7 @@ fn return57(s:&mut Session,b:Batch55){
     s.vm.release_view56(b.mesh);
     {
         let path=prepared_key70(&s.vm.store.object(b.mesh).path,&b.variant);
-        let data=Prepared57{rig:b.rig,pixels:b.pixels,total:b.total,source:b.source};
+        let data=Prepared57{rig:b.rig,pixels:b.pixels,sizes018:b.sizes018,total:b.total,source:b.source};
         let mut cache=PREFETCH57.lock().unwrap();
         if !cache.iter().any(|(p,_)|p==&path) && cache.iter().map(|(_,x)|cost57(x)).sum::<usize>()+cost57(&data)<=14*1024*1024{
             cache.push((path,data));

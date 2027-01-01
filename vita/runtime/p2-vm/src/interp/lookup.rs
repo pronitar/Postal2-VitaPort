@@ -97,7 +97,15 @@ impl<L: LoaderRef> Vm<L> {
         let object_name = pkg.name(pkg.exports[export].object_name).to_owned();
         let native_id = if is_native_declaration(native, flags) { crate::native_id::Native::from_name(&object_name) } else { None };
         let mem = self.store.memory.of(&layout);
-        let hook = crate::script_hooks::ScriptHook::of(&object_name, params.len());
+        let hook = if object_name.eq_ignore_ascii_case("BlowThisUp") && params.len() == 2
+            && loaded.name.eq_ignore_ascii_case("FX")
+            && pkg.object_name(pkg.exports[export].package_index)
+                .is_some_and(|class| class.eq_ignore_ascii_case("KActorExplodable"))
+        {
+            Some(crate::script_hooks::ScriptHook::VehicleGroundRecovery020)
+        } else {
+            crate::script_hooks::ScriptHook::of(&object_name, params.len())
+        };
         // Class Tick only. Streaming.Tick, probes and other state overrides
         // are separate exports. Never specialize a state by the pawn's class.
         // NPC94: mark only the stock 5100 caller and callee. The caller has

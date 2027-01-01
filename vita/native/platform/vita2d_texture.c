@@ -790,7 +790,13 @@ int leaf_indexed94(const vita2d_texture *texture, SceGxmPrimitiveType mode, cons
 // surface, UI draw or matrix mutation can occur between these two calls.
 extern float _vita2d_ortho_matrix[16];
 static struct { void *matrix; unsigned color[64];void *data[64];
-    const vita2d_texture *last;unsigned n,draws,reuse,binds; } opaque66;
+    const vita2d_texture *last;unsigned n,draws,reuse,binds;
+    void *light_matrix,*light_tint[16];
+    const SceGxmTexture *light_last;
+    int light_mode;
+} opaque66;
+#include "light-draw-017.h"
+
 void begin_opaque66(void){
     memset(&opaque66,0,sizeof opaque66);
     if(vita2d_pool_free_space()<205000)return;
@@ -801,6 +807,7 @@ void begin_opaque66(void){
     sceGxmSetBackPolygonMode(_vita2d_context,SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
 }
 static int submit80(const vita2d_texture *tex,const vita2d_texture_vertex *v,unsigned n,unsigned color,const uint16_t *indices){
+    light_end_span017();
     if(!opaque66.matrix){
         return 0;
     }
@@ -842,7 +849,62 @@ int opaque_pair80(const vita2d_texture *tex,const vita2d_texture_vertex *v,unsig
     for(unsigned j=0;j<more;j++)idx[n+j]=(uint16_t)(offset+j);
     return submit80(tex,v,n+more,color,idx);
 }
+extern SceGxmFragmentProgram *modulate016;
+extern SceGxmFragmentProgram *flow_program017;
+extern const SceGxmProgramParameter *flow_param017;
+static int flow_product017(const vita2d_texture *tex,const vita2d_texture_vertex *v,unsigned n,
+                           const SceGxmTexture *light,const uint16_t *uv,unsigned flash){
+    if(!flow_program017||!light||!uv||!n||flash>15u)return 0;
+    if(!opaque66.light_matrix){
+        void *matrix=vita2d_pool_memalign(64,64);
+        if(!matrix||sceGxmSetUniformDataF(matrix,light_wvp017,0,16,_vita2d_ortho_matrix)<0)return 0;
+        opaque66.light_matrix=matrix;
+    }
+    // Both layers have the same base UV. Only their translations differ.
+    const float param[4]={v[n].u-v[0].u,v[n].v-v[0].v,(float)flash,0.f};
+    void *state=vita2d_pool_memalign(64,64);
+    if(!state||sceGxmSetUniformDataF(state,flow_param017,0,4,param)<0)return 0;
+    SceGxmContext *ctx=_vita2d_context;
+    sceGxmSetVertexProgram(ctx,light_vertex017);
+    sceGxmSetFragmentProgram(ctx,flow_program017);
+    opaque66.light_mode=1;
+    int ok=sceGxmSetVertexDefaultUniformBuffer(ctx,opaque66.light_matrix)>=0 &&
+           sceGxmSetFragmentDefaultUniformBuffer(ctx,state)>=0 &&
+           sceGxmSetFragmentTexture(ctx,0,&tex[0].gxm_tex)>=0 &&
+           sceGxmSetFragmentTexture(ctx,1,light)>=0 &&
+           sceGxmSetFragmentTexture(ctx,2,&tex[1].gxm_tex)>=0 &&
+           sceGxmSetVertexStream(ctx,0,v)>=0 && sceGxmSetVertexStream(ctx,1,uv)>=0 &&
+           sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,vita2d_get_linear_indices(),n)>=0;
+    light_end_span017();
+    if(ok)++opaque66.draws;
+    return ok;
+}
+int flow_draw016(const vita2d_texture *tex,const vita2d_texture_vertex *v,unsigned n,unsigned color,
+                 const SceGxmTexture *light,const uint16_t *uv,unsigned flash){
+    if(!opaque66.matrix)return 0;
+    if(flow_product017(tex,v,n,light,uv,flash))return 1;
+    if(!modulate016)return 0;
+    // Reserve the fixed tint first. After submitting layer one there must
+    // never be an allocation failure between the two depth-matched passes.
+    const float white[4]={1.f,1.f,1.f,1.f};
+    void *w=vita2d_pool_memalign(64,64);
+    if(!w||sceGxmSetUniformDataF(w,_vita2d_textureTintColorParam,0,4,white)<0)return 0;
+    if(!submit80(tex,v,n,color,vita2d_get_linear_indices()))return 0;
+    SceGxmContext *ctx=_vita2d_context;
+    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_EQUAL);
+    sceGxmSetFragmentProgram(ctx,modulate016);
+    sceGxmSetVertexDefaultUniformBuffer(ctx,opaque66.matrix);
+    sceGxmSetFragmentDefaultUniformBuffer(ctx,w);
+    sceGxmSetFragmentTexture(ctx,0,&tex[1].gxm_tex);
+    sceGxmSetVertexStream(ctx,0,v+n);
+    sceGxmDraw(ctx,SCE_GXM_PRIMITIVE_TRIANGLES,SCE_GXM_INDEX_FORMAT_U16,vita2d_get_linear_indices(),n);
+    sceGxmSetFragmentProgram(ctx,_vita2d_textureTintFragmentProgram);
+    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_LESS);
+    opaque66.last=NULL; ++opaque66.draws;
+    return 1;
+}
 void end_opaque66(unsigned *info){
+    light_end_span017();
     info[0]=opaque66.draws;info[1]=opaque66.reuse;info[2]=opaque66.binds;
     opaque66.matrix=NULL;opaque66.last=NULL;
 }

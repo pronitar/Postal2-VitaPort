@@ -28,13 +28,12 @@ fn bake517(model:&p2_assets::Model,poly:&p2_assets::ModelPolygon,ix:[usize;3],li
     }
     // Approximate overbright display response in the Vita fixed tint pass.
     // Quantization allows adjacent faces with similar illumination to merge.
-    // A single colour multiplies a complete triangle on Vita. Limit the
-    // chroma of the *illumination*, preserving the underlying diffuse colour.
     let lum=(total[0]*54+total[1]*183+total[2]*19+128)>>8;
     *linear75=Some((lum as f32/510.).clamp(0.,1.));
-    for c in &mut total{*c=(*c*3+lum+2)/4;}
     let [red,green,blue]=total;
-    if red.max(green).max(blue)-red.min(green).min(blue)<=4 {
+    // Near-neutral RGB565 can differ by one half of a 5-bit channel step.
+    // Test the original texels' average; a step in the 3-bit tint is larger.
+    if red.max(green).max(blue)-red.min(green).min(blue)<=16 {
         total=[(red+green+blue+1)/3;3];
     }
     let mut packed=0x8000;
@@ -44,14 +43,14 @@ fn bake517(model:&p2_assets::Model,poly:&p2_assets::ModelPolygon,ix:[usize;3],li
     }
     Some(packed<<16)
 }
-fn limit_groups517(tris:&mut Faces56,solid:usize){
+fn limit_groups517(tris:&mut Faces56,lightmaps:&LightMaps017){
     // Respect the original static batch cap even on very large expansions.
-    if tris.groups56()<=15700{return}
-    for mask in [0x81b6_ffffu32,0x8124_ffff,0xffff]{
+    if tris.groups56(lightmaps)<=15700{return}
+    for mask in [0xa1b6_ffffu32,0xa124_ffff,0xffff]{
         for i in 0..tris.len(){
             let v=&mut tris.at(i).material;
             if *v&0x8000_0000!=0{*v&=mask;}
         }
-        if tris.groups56()<=15700{break}
+        if tris.groups56(lightmaps)<=15700{break}
     }
 }

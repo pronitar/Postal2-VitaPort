@@ -58,7 +58,7 @@ pub(super) fn kind41(name:&str)->Option<u32> {
         _=>return None,
     })
 }
-pub(super) fn collect(s:&Session,v:Camera,scan:&actors::ActorScanner,snap:&actors::Snapshot)->Frame {
+pub(super) fn collect(s:&mut Session,v:Camera,scan:&actors::ActorScanner,snap:&actors::Snapshot)->Frame {
     let vm=&s.vm;
     let st=&vm.store;
     let pc=s.player;
@@ -106,19 +106,21 @@ pub(super) fn collect(s:&Session,v:Camera,scan:&actors::ActorScanner,snap:&actor
     // The UE2 scripts update ZoneInfo at run time, including transitions
     // and scope changes. A local head volume overrides the world only
     // when the eye belongs to the player. Keep FlashFog independent.
-    let volume75=(!v.external).then(||live(s.pawn,"HeadVolume")).flatten()
-        .filter(|&z|st.flag_of(z,p2_vm::Prop::bDistanceFog) &&
-              st.float_of(z,p2_vm::Prop::DistanceFogEnd)>st.float_of(z,p2_vm::Prop::DistanceFogStart));
-    if let Some(z)=volume75.or_else(||vm.zone_at(v.position.into()).or_else(||vm.level()))
-        && st.flag_of(z,p2_vm::Prop::bDistanceFog){
+    let fog_of = |z| {
+        if st.is_deleted(z) || !st.flag_of(z,p2_vm::Prop::bDistanceFog) {return None}
         let start=st.float_of(z,p2_vm::Prop::DistanceFogStart);
         let end=st.float_of(z,p2_vm::Prop::DistanceFogEnd);
-        if start.is_finite() && end.is_finite() && end>start && end>0.
-            && let Some([r,g,b,_])=st.color_of(z,"DistanceFogColor"){
-            fx.zone_start75=start;fx.zone_end75=end;
-            fx.zone_rgb75=u32::from_le_bytes([r,g,b,0]);
-            if st.flag_of(z,"bClearToFogColor"){fx.zone_rgb75|=1<<31;}
-        }
+        if !start.is_finite() || !end.is_finite() || end<=start || end<=0. {return None}
+        let [r,g,b,_]=st.color_of(z,"DistanceFogColor")?;
+        let clear=u8::from(st.flag_of(z,"bClearToFogColor")) << 7;
+        Some((start,end,u32::from_le_bytes([r,g,b,clear])))
+    };
+    let volume_fog = (!v.external).then(||live(s.pawn,"HeadVolume")).flatten().and_then(fog_of);
+    let zone_fog = || vm.zone_at(v.position.into()).or_else(||vm.level()).and_then(fog_of);
+    if let Some((start,end,rgb))=volume_fog.or_else(zone_fog) {
+        fx.zone_start75=start;
+        fx.zone_end75=end;
+        fx.zone_rgb75=rgb;
     }
     // ClothesScreen uses BlackBox64 for both the tile and the background.
     // The retail interaction owns changing the outfit, its sound and timing.
@@ -494,6 +496,28 @@ pub(super) fn collect(s:&Session,v:Camera,scan:&actors::ActorScanner,snap:&actor
         if flags==0 {continue}
         fx.sources[fx.count as usize]=Source{hit:[0.;3],position:[a.x,a.y,a.z],height:a.height.clamp(5.,100.),yaw:a.yaw,flags,id:a.id};
         fx.count+=1;
+    }
+    #[cfg(target_os="vita")]
+    {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn atm_probe_halo018(eye: *const [f32; 3], yaw: f32, pitch: f32, roll: f32, zoom: f32,
+                vm: *mut c_void, blocked: unsafe extern "C" fn(*mut c_void, *const [f32; 3], *const [f32; 3]) -> i32);
+        }
+
+        unsafe extern "C" fn blocked_halo018(
+            vm: *mut c_void, eye: *const [f32; 3], lamp: *const [f32; 3],
+        ) -> i32 {
+            // The C call is synchronous. Its stack arrays and the exclusive
+            // VM pointer remain valid for the duration of this callback.
+            let (vm, eye, lamp) = unsafe { (&mut *vm.cast::<crate::GameVm>(), *eye, *lamp) };
+            i32::from(vm.corona_blocked(eye.into(), lamp.into()))
+        }
+
+        unsafe {
+            atm_probe_halo018(&v.position, v.yaw, v.pitch, fx.roll, fx.zoom,
+                std::ptr::from_mut(&mut s.vm).cast(), blocked_halo018);
+        }
     }
     fx
 }

@@ -4,9 +4,23 @@ use crate::{BodyId, Impact, MOVER_REACH, STEP, World, from_rapier, ragdoll, step
 
 impl World {
     pub fn wake(&mut self, id: BodyId) {
+        self.wake_part(id, &mut None);
+    }
+
+    pub(crate) fn wake_part(&mut self, id: BodyId, checked_pile: &mut Option<usize>) {
         self.wakes += 1;
         self.wake_body(id.0);
-        for handle in self.dormant_pile(id.0) {
+        if self.dormant.is_empty() {
+            return;
+        }
+        let Some(&ragdoll) = self.ragdoll_index.get(&id.0) else { return };
+        // A batch changes velocities and activation, so its collider poses
+        // stay fixed and the set of dormant bodies can only shrink.
+        if *checked_pile == Some(ragdoll) {
+            return;
+        }
+        *checked_pile = Some(ragdoll);
+        for handle in self.dormant_pile(ragdoll) {
             self.wake_body(handle);
         }
     }

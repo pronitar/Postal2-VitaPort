@@ -55,7 +55,14 @@ pub fn index(dir:&Path,pl:bool)->RunResult<Loader>{
 pub fn classic51(loader:&Loader)->bool {
     loader.find("AWGame").is_none() && loader.find("AWCharacters").is_none()
 }
-pub fn motion51(loader:&Loader)->&'static [&'static str] {
+pub fn motion51(loader: &Loader) -> impl Iterator<Item = &'static str> + use<> {
+    body_motion51(loader).iter().copied().chain(
+        ["heads", "MoreHeads", "AW_Heads"]
+            .map(|name| loader.find(name).map(|_| name)).into_iter().flatten(),
+    )
+}
+
+fn body_motion51(loader:&Loader)->&'static [&'static str] {
     // The global rig cache contains bones only. LinkSkelAnim also needs
     // the UKX export directory before it can resolve the native sequences.
     // Append to keep existing package order. Clip data stays demand-read.
@@ -102,7 +109,7 @@ struct Batch{
 impl Batch{
     fn new(game:&Path)->RunResult<Self>{
         let loader=index(&super::retail422::packages(game,false),false)?;
-        let mut order=motion51(&loader).iter().map(|&s|s.to_owned()).collect::<Vec<_>>();
+        let mut order=motion51(&loader).map(str::to_owned).collect::<Vec<_>>();
         order.extend(scripts(&loader,false)?);
         Ok(Self{extra:0,loader,root:game.to_owned(),order,cursor:0,bytes:0,work_us:0,peak_us:0,started:Instant::now()})
     }
@@ -120,7 +127,7 @@ impl Batch{
         let Some(name)=self.order.get(self.cursor) else{return self.extra414()};
         // The UKX reader loads compact object directories only. U files are
         // ordinary package payloads. Leave space for tables and parser scratch.
-        let need=if self.cursor<motion51(&self.loader).len(){2*1024*1024}else{
+        let need=if self.cursor<motion51(&self.loader).count(){2*1024*1024}else{
             std::fs::metadata(self.loader.find(name).ok_or("missing preload file")?)?.len()
         };
         if self.bytes.saturating_add(need)>WARM_MAX || !room((need*2+2*1024*1024) as u32){return Ok(false)}
@@ -245,7 +252,7 @@ mod warm83 {
         if stopped(){return Ok(None)}
         let mut loader=index(&super::super::retail422::packages(game,false),false)?;
         let mut bytes=0u64;
-        for &name in motion51(&loader){
+        for name in motion51(&loader){
             if stopped(){return Ok(None)}
             let id=loader.load(name)?;
             bytes+=loader.package(id).data.resident_len() as u64;

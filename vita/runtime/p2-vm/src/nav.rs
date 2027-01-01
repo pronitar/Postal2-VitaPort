@@ -106,6 +106,16 @@ fn edge84_matches_live_reads_across_callbacks_and_wrap() {
 
 impl Node {
     #[inline]
+    fn reset_clean020(&self, store:&ObjectStore)->bool {
+        if let Some((layout,words))=self.live82(store)
+            && let (Some(&0),Some(extra),Some(cost))=(words.get(layout.end as usize),
+                words.get(layout.extra as usize),words.get(layout.cost as usize)) {
+            return extra==cost
+        }
+        false
+    }
+
+    #[inline]
     fn live82<'a>(&self, store: &'a ObjectStore) -> Option<(NavLayout82, &'a [u32])> {
         let layout = self.layout82?;
         let object = store.object(self.actor);
@@ -203,6 +213,7 @@ pub(crate) struct Graph {
     queue82: BinaryHeap<Reverse<(i32, usize)>>,
     route90: Vec<(ObjectId, Vector, usize)>,
     special_paths: [Option<ObjectId>; GOAL_LIST],
+    armed020: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -557,20 +568,35 @@ impl<L: LoaderRef> Vm<L> {
         self.graph();
         let Some(graph) = &mut self.nav_graph else { return };
         graph.search.clear(graph.nodes.len());
-        for node in &graph.nodes {
-            let actor = node.actor;
-            if let Some((layout, words)) = node.live82(&self.store)
-                && let (Some(&0), Some(a), Some(b)) = (words.get(layout.end as usize),
-                    words.get(layout.extra as usize), words.get(layout.cost as usize))
-                && a == b { continue; }
-            if self.store.flag_of(actor, Prop::bEndPoint) {
-                self.store.set(actor, Prop::bEndPoint, Value::Bool(false));
-            }
-            let extra = self.store.int_of(actor, Prop::ExtraCost);
-            if self.store.int_of(actor, Prop::cost) != extra {
-                self.store.set(actor, Prop::cost, Value::Int(extra));
-            }
+        let (valid,mut changed)=self.store.objects.karma92.take_nav020();
+        let incremental=graph.armed020 && valid && !self.diagnostics.count_work;
+        // A node is queued only once on its first writable access. Restore
+        // graph order even if scripts edited the nodes in another order.
+        if incremental {
+            changed.retain(|id|graph.index.contains_key(id));
+            changed.sort_unstable_by_key(|id|graph.index[id]);
         }
+        let count=if incremental {changed.len()} else {graph.nodes.len()};
+        let mut complete=true;
+        for i in 0..count {
+            let node=if incremental {&graph.nodes[graph.index[&changed[i]]]} else {&graph.nodes[i]};
+            let actor=node.actor;
+            if !node.reset_clean020(&self.store) {
+                if self.store.flag_of(actor, Prop::bEndPoint) {
+                    self.store.set(actor, Prop::bEndPoint, Value::Bool(false));
+                }
+                let extra=self.store.int_of(actor, Prop::ExtraCost);
+                if self.store.int_of(actor, Prop::cost)!=extra {
+                    self.store.set(actor, Prop::cost, Value::Int(extra));
+                }
+                // Unexpected packages, substituted classes and missing properties
+                // retain the original full pass. No stale value may enter the cache.
+                if !node.reset_clean020(&self.store) {complete=false;continue}
+            }
+            complete &= self.store.objects.karma92.watch020(actor);
+        }
+        graph.armed020=complete;
+        self.store.objects.karma92.finish_nav020(changed,complete);
     }
 
     pub(crate) fn find_path(&mut self, controller: ObjectId, goal: Option<ObjectId>, location: Vector, reset: PathReset) -> Result<Option<ObjectId>, Error> {
@@ -842,6 +868,9 @@ impl<L: LoaderRef> Vm<L> {
         }
         let mut graph = self.nav_graph.take().unwrap_or_default();
         let searched = self.breadth_path_to(&mut graph, pawn, start, start_distance as i32, evaluator);
+        // A re-entrant SpecialCost or inventory script can build a second
+        // graph and consume its own reset queue while the first is borrowed.
+        if self.nav_graph.is_some(){graph.armed020=false;}
         self.nav_graph = Some(graph);
         let Searched { best, best_weight, search } = searched?;
         self.set_route_cache(controller, pawn, &FoundRoute { best, weight: &search.weight, previous: &search.previous, start_distance, end_distance });
@@ -1400,6 +1429,65 @@ fn search90_mixed_clear_keep_matches_full_reset() {
             }
             assert_eq!(search.weight, w);
             assert_eq!(search.previous, p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_reset020_tests {
+    use super::*;
+    use std::sync::Arc;
+    use p2_test_package::{PackageBuilder, PropertyType};
+    use p2_package::Loader;
+
+    #[test]
+    fn randomized_node_resets_match_full_walk_after_nested_and_bulk_writes() {
+        let mut package=PackageBuilder::new("Routes");
+        let actor=package.class("Actor", None);
+        package.property(actor,"bEndPoint",PropertyType::Bool,0);
+        package.property(actor,"bBlocked",PropertyType::Bool,0);
+        package.property(actor,"cost",PropertyType::Int,0);
+        package.property(actor,"ExtraCost",PropertyType::Int,0);
+        let dir=package.write_to_temp("nav020-reset").unwrap();
+        let mut loader=Loader::new(&dir,&["*.u".into()]).unwrap();
+        loader.load_scripts().unwrap();
+        let mut vm=Vm::new(Arc::new(loader));
+        let class=vm.find_class("Routes","Actor").unwrap();
+        let mut graph=Graph::default();
+        use crate::PropertyName;
+        let offset=|p:Prop|p.word_in(&vm.store,class).unwrap().0;
+        let layout=NavLayout82{class,end:offset(Prop::bEndPoint),extra:offset(Prop::ExtraCost),
+            cost:offset(Prop::cost),blocked:offset(Prop::bBlocked),door:false};
+        for n in 0..97 {
+            let id=vm.new_object(class,None);
+            vm.store.track72(id,true);
+            graph.index.insert(id,n);
+            graph.nodes.push(Node{actor:id,layout82:Some(layout),location:Vector::ZERO,
+                radius:1.,height:1.,specs:Vec::new()});
+        }
+        let actors:Vec<_>=graph.nodes.iter().map(|n|n.actor).collect();
+        vm.nav_graph=Some(graph);
+        vm.clear_paths();
+        assert!(vm.nav_graph.as_ref().unwrap().armed020);
+        let mut expected=[0i32;97];
+        for step in 1..129 {
+            for j in (0..step%11).rev() {
+                let i=(step*7+j*31)%97;
+                let id=actors[i];
+                expected[i]=step as i32-j as i32;
+                vm.store.set(id,Prop::ExtraCost,Value::Int(expected[i]));
+                vm.store.set_unstamped(id,Prop::cost,Value::Int(-1));
+                vm.store.set(id,Prop::bEndPoint,Value::Bool(true));
+            }
+            if step%19==0 {let _=vm.store.objects.allocated600().count();}
+            if step%13==0 {vm.nav_graph.as_mut().unwrap().armed020=false;}
+            if step%17==0 {let (_image,_)=vm.store.image78();}
+            vm.clear_paths();
+            vm.clear_paths();
+            for (i,&id) in actors.iter().enumerate() {
+                assert!(!vm.store.flag_of(id,Prop::bEndPoint));
+                assert_eq!(vm.store.int_of(id,Prop::cost),expected[i]);
+            }
         }
     }
 }

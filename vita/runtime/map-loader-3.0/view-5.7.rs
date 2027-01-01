@@ -4,16 +4,18 @@ use p2_package::{Loader, PackageId};
 use p2_script::{Objects, Source};
 use std::{collections::HashMap,path::Path,sync::{OnceLock,Mutex}};
 
-const TEXTURE_SIDE: u32 = 128;
-const TEXTURE_BYTES: usize = TEXTURE_SIDE as usize * TEXTURE_SIDE as usize * 4;
+const VIEW_BASE018: usize = 128;
+const VIEW_TEXTURES018: usize = 32;
+const VIEW_PIXELS018: usize = VIEW_TEXTURES018 * VIEW_BASE018 * VIEW_BASE018;
 const MAX_TEXTURES: usize = 320;
+type ViewTexture018 = Option<(PackageId, usize)>;
 
 #[derive(Clone, Copy)]
 struct Material {
     id: u32,
 }
 struct Atlas {
-    pixels: Vec<u8>,
+    textures: Vec<ViewTexture018>,
     cache: HashMap<(PackageId, i32), Material>,
 }
 
@@ -53,39 +55,14 @@ impl Atlas {
                     reference = index as i32 + 1;
                 }
                 BaseTexture::Texture(r) => {
-                    let texture =
-                        texture500(loader,id,usize::try_from(r-1).ok()?)?;
-                    let palette = texture.palette.and_then(|p| {
-                        let (owner, index) = loader.loaded_export(id, p)?;
-                        
-                        loader.package(owner).with_export30(index,read_palette)
-                    });
-                    let (w, h, pixels) = texture_rgba(&texture, palette.as_deref())?;
-                    if w == 0 || h == 0 || self.pixels.len() >= MAX_TEXTURES * TEXTURE_BYTES {
-                        return None;
+                    let reference = Some((id, usize::try_from(r.checked_sub(1)?).ok()?));
+                    if let Some(slot) = self.textures.iter().position(|&old| old == reference) {
+                        return Some(Material { id: slot as u32 });
                     }
-                    let slot = (self.pixels.len() / TEXTURE_BYTES) as u32;
-                    for y in 0..TEXTURE_SIDE {
-                        for x in 0..TEXTURE_SIDE {
-                            let mut rgb = [0u64; 3];
-                            let mut count = 0;
-                            let top = y * h / TEXTURE_SIDE;
-                            let left = x * w / TEXTURE_SIDE;
-                            let bottom = ((y + 1) * h / TEXTURE_SIDE).max(top + 1);
-                            let right = ((x + 1) * w / TEXTURE_SIDE).max(left + 1);
-                            for row in top..bottom {
-                                for col in left..right {
-                                    let pixel = pixels[(row * w + col) as usize];
-                                    for i in 0..3 {
-                                        rgb[i] += pixel[i] as u64;
-                                    }
-                                    count += 1;
-                                }
-                            }
-                            self.pixels.extend(rgb.map(|v| (v / count) as u8));
-                            self.pixels.push(255);
-                        }
-                    }
+                    if self.textures.len() >= MAX_TEXTURES { return None; }
+                    self.textures.try_reserve(1).ok()?;
+                    let slot = self.textures.len() as u32;
+                    self.textures.push(reference);
                     return Some(Material { id: slot });
                 }
                 _ => return None,
@@ -105,6 +82,43 @@ struct Model {
     uv: Vec<[f32; 2]>,
     parts: Vec<(u32, Vec<u16>)>,
 }
+// Assign compact vertex IDs in first-use order without changing any triangle
+// or material order. Valid source wedges fit in u16 and the output has at most
+// one vertex per original index, including meshes with unused wedges.
+fn compact_view020(parts: &mut [(u32, Vec<u16>)], wedge_count: usize) -> Option<Vec<u16>> {
+    let mut compact = Vec::new();
+    let mut remap = vec![None; wedge_count];
+    for (_, indices) in parts {
+        for index in indices {
+            let mapped = remap.get_mut(usize::from(*index))?;
+            if let Some(id) = *mapped {
+                *index = id;
+            } else {
+                let id = u16::try_from(compact.len()).ok()?;
+                compact.push(*index);
+                *mapped = Some(id);
+                *index = id;
+            }
+        }
+    }
+    Some(compact)
+}
+
+#[test]
+fn compact_view_preserves_materials_and_triangle_order() {
+    let original = vec![(3, vec![8, 3, 5, 5, 3, 2]), (0, vec![8, 2, 1])];
+    let mut parts = original.clone();
+    let compact = compact_view020(&mut parts, 12).unwrap();
+    assert_eq!(compact, [8, 3, 5, 2, 1]);
+    for (_, indices) in &mut parts {
+        for index in indices {
+            *index = compact[usize::from(*index)];
+        }
+    }
+    assert_eq!(parts, original);
+    assert!(compact_view020(&mut parts, 8).is_none());
+}
+
 // UE2 weapons can attach a second actor to an otherwise invisible proxy.
 // Resolve it in the parent bone frame for each frame, including the swing.
 struct Attachment415 { socket:pose::Frame, bone: usize, points: Vec<[f32;3]> }
@@ -242,7 +256,7 @@ fn animated(
     if name=="ED_Weapons.ED_Dusters_NEW" && variant=="FistsWeapon" && result.parts.len()>1 {
         result.parts.remove(0);
     }
-    Some((Rig55{inv,attachment,model:result},p2_vm::ViewSource57::from_archive(m,p,anim,ap)))
+    Some((Rig55{inv,attachment,model:result,vertex_wedges020:Vec::new()},p2_vm::ViewSource57::from_archive(m,p,anim,ap)))
 }
 // An export reader keeps the native file offset for pointers in mip records.
 // Parse properties against an ephemeral package table. Never retain a byte
@@ -264,7 +278,81 @@ pub(crate) fn register500(path:&str,index:usize,keys:&[u32]){
     let mut dict=DICT.get_or_init(||Mutex::new(Dictionary::new())).lock().unwrap();
     for &k in keys{dict.insert(k,(path.to_owned(),index));}
 }
-struct Prepared57 { rig:Rig55, source:p2_vm::ViewSource57, pixels:Vec<u16>, total:usize }
+struct Prepared57 {
+    rig: Rig55,
+    source: p2_vm::ViewSource57,
+    pixels: Vec<u16>,
+    sizes018: [[u16; 2]; VIEW_TEXTURES018],
+    total: usize,
+}
+
+fn color565018([r, g, b, _]: [u8; 4]) -> u16 {
+    ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
+}
+
+fn view_tile018(loader: &Loader, item: ViewTexture018, available: usize, output: &mut Vec<u16>) -> Option<[u16; 2]> {
+    let base = VIEW_BASE018 as u32;
+    if let Some((id, index)) = item && let Some(texture) = texture500(loader, id, index) {
+        let valid = |mip: &Mip| {
+            let [w, h] = [mip.width, mip.height];
+            !mip.data.is_empty() && (1..=1024).contains(&w) && (1..=1024).contains(&h)
+                && texture.format.mip_bytes(w, h) <= mip.data.len()
+        };
+        if let Some(first) = texture.mips.iter().position(valid) {
+            let original = &texture.mips[first];
+            let longest = original.width.max(original.height);
+            let mut size = [base; 2];
+            for edge in [512, 256] {
+                if longest < if edge == 512 { 1024 } else { 256 } { continue; }
+                let fit = [original.width, original.height].map(|side| {
+                    (side * edge / longest).max(8).next_power_of_two()
+                });
+                let count = (fit[0] * fit[1]) as usize;
+                if count <= available && output.try_reserve_exact(count).is_ok() {
+                    size = fit;
+                    break;
+                }
+            }
+            let start = if size == [base; 2] { first } else {
+                texture.mips.iter().rposition(|mip| valid(mip) && mip.width >= size[0] && mip.height >= size[1])
+                    .unwrap_or(first)
+            };
+            let palette = texture.palette.and_then(|p| {
+                let (owner, index) = loader.loaded_export(id, p)?;
+                loader.package(owner).with_export30(index, read_palette)
+            });
+            if let Some((w, h, pixels)) = (start..texture.mips.len()).filter(|&level| valid(&texture.mips[level]))
+                .find_map(|level| mip_rgba(&texture, level, palette.as_deref()))
+            {
+                let [width, height] = size;
+                output.try_reserve_exact((width * height) as usize).ok()?;
+                for y in 0..height {
+                    let top = y * h / height;
+                    let bottom = ((y + 1) * h / height).max(top + 1);
+                    for x in 0..width {
+                        let left = x * w / width;
+                        let right = ((x + 1) * w / width).max(left + 1);
+                        let mut rgb = [0u32; 3];
+                        for row in top..bottom {
+                            for col in left..right {
+                                let pixel = pixels[(row * w + col) as usize];
+                                for c in 0..3 { rgb[c] += u32::from(pixel[c]); }
+                            }
+                        }
+                        let count = (bottom - top) * (right - left);
+                        let [r, g, b] = rgb.map(|sum| (sum / count) as u8);
+                        output.push(color565018([r, g, b, 255]));
+                    }
+                }
+                return Some(size.map(|side| side as u16));
+            }
+        }
+    }
+    let fallback = VIEW_BASE018 * VIEW_BASE018;
+    output.try_reserve_exact(fallback).ok()?;
+    output.resize(output.len() + fallback, color565018([147, 142, 128, 255]));
+    Some([base as u16; 2])
+}
 static PREFETCH57: Mutex<Vec<(String,Prepared57)>>=Mutex::new(Vec::new());
 fn prepare57(loader:&mut Loader,path:&str,index:usize,variant:&str)->Option<Prepared57>{
     let pkg=path.split('.').next()?;
@@ -282,25 +370,37 @@ fn prepare57(loader:&mut Loader,path:&str,index:usize,variant:&str)->Option<Prep
     };
     for extra in extra_packages{if let Ok(owner)=loader.load(extra){let _=loader.load_imports(owner);}}
     if loader.loaded_id("Characters").is_none(){loader.load("Characters").ok()?;}
-    let mut atlas=Atlas{pixels:[147,142,128,255].repeat(TEXTURE_BYTES/4),cache:HashMap::new()};
-    let mut skins=Atlas{pixels:vec![0;TEXTURE_BYTES],cache:HashMap::new()};
+    let mut atlas=Atlas{textures:vec![None],cache:HashMap::new()};
+    let mut skins=Atlas{textures:vec![None],cache:HashMap::new()};
     let (mut rig,source)=animated(loader,id,index,&mut atlas,path,&mut skins,variant)?;
-    let base=atlas.pixels.len()/TEXTURE_BYTES;
-    atlas.pixels.extend_from_slice(&skins.pixels[TEXTURE_BYTES..]);
-    let textures=atlas.pixels.len()/TEXTURE_BYTES;
-    if textures>32{return None}
     let model=&mut rig.model;
     let n=model.uv.len();
-    if n==0 || n>10000 || model.parts.len()>32 || model.parts.is_empty(){return None}
+    if n==0 || n>10000 || model.parts.len()>VIEW_TEXTURES018 || model.parts.is_empty(){return None}
     let mut total=0;
+    let mut used=Vec::new();
     for (mat,indices) in &mut model.parts {
-        if *mat>=0x10001{*mat=base as u32+*mat-0x10001}
-        if *mat as usize>=textures || indices.is_empty() || indices.len()%3!=0 || indices.iter().any(|&v|v as usize>=n){return None}
+        let item = if *mat >= 0x10001 { *skins.textures.get((*mat - 0x10000) as usize)? }
+            else { *atlas.textures.get(*mat as usize)? };
+        if indices.is_empty() || indices.len()%3!=0 || indices.iter().any(|&v|v as usize>=n){return None}
+        let i = used.iter().position(|&old| old == item).unwrap_or_else(|| {
+            let next=used.len();
+            used.push(item);
+            next
+        });
+        *mat=i as u32;
         total+=indices.len();
     }
     if total>21000{return None}
-    let pixels=atlas.pixels.chunks_exact(4).map(|p|((p[0] as u16>>3)<<11)|((p[1] as u16>>2)<<5)|(p[2] as u16>>3)).collect();
-    Some(Prepared57{rig,source,pixels,total})
+    rig.vertex_wedges020 = compact_view020(&mut model.parts, n)?;
+    let mut sizes018=[[0u16; 2]; VIEW_TEXTURES018];
+    let mut pixels=Vec::new();
+    for (i,&item) in used.iter().enumerate() {
+        // Guarantee that every later slot can keep the previous 128-square fallback.
+        let reserved=(used.len()-i-1)*VIEW_BASE018*VIEW_BASE018;
+        let available=VIEW_PIXELS018.checked_sub(pixels.len()+reserved)?;
+        sizes018[i]=view_tile018(loader,item,available,&mut pixels)?;
+    }
+    Some(Prepared57{rig,source,pixels,sizes018,total})
 }
 fn open57(root:&Path)->Option<Loader>{
     let paths=["*.u","../Animations/*.ukx","../Textures/*.utx","../StaticMeshes/*.usx",
@@ -313,7 +413,8 @@ fn open57(root:&Path)->Option<Loader>{
     Some(loader)
 }
 fn cost57(b:&Prepared57)->usize{
-    b.source.cost57()+b.pixels.len()*2+b.rig.model.uv.len()*20+b.rig.inv.len()*48+
+    b.source.cost57()+b.pixels.capacity()*2+size_of_val(&b.sizes018)+b.rig.model.uv.len()*20+b.rig.inv.len()*48+
+    b.rig.vertex_wedges020.capacity()*size_of::<u16>()+
     b.rig.model.parts.iter().map(|(_,i)|i.capacity()*2).sum::<usize>()
 }
 // Only predecode assets present in this installation. The VM has no object IDs yet.
@@ -390,7 +491,7 @@ fn batch500(root:&Path,path:&str,index:usize,vm:&mut GameVm,bank:usize,mesh:Obje
         let mut cache=PREFETCH57.lock().ok()?;
         cache.iter().position(|(p,_)|p.eq_ignore_ascii_case(&id70)).map(|i|cache.swap_remove(i).1)
     };
-    let Prepared57{rig,source,pixels,total}=if let Some(b)=ready{b}else{
+    let Prepared57{rig,source,pixels,sizes018,total}=if let Some(b)=ready{b}else{
         DECODE56.fetch_add(1,Ordering::Relaxed);
         report_line!("VIEW57 uncached={path} variant={variant}");
         if let Some(pool)=preparer.as_mut(){
@@ -399,7 +500,7 @@ fn batch500(root:&Path,path:&str,index:usize,vm:&mut GameVm,bank:usize,mesh:Obje
     };
     if bank==1 && total>1024{return None}
     vm.attach_view57(mesh,&source);
-    Some(Batch55{matrices80:Vec::new(),mesh,source,total,bytes:0,rig,pixels,dirty:true,vertices:Vec::new(),
+    Some(Batch55{matrices80:Vec::new(),mesh,source,total,bytes:0,rig,pixels,sizes018,dirty:true,vertices:Vec::new(),
          key:key(path),variant:variant.to_owned(),visible:false,fov:0.,last:None,points:Vec::new(),wedges:Vec::new()})
 }
 include!("skin-5.7.rs");

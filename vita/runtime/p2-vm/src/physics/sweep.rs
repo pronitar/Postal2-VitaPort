@@ -52,28 +52,35 @@ impl<L: LoaderRef> Vm<L> {
             }
         }
         let phase = self.profile_start();
-        let mut consider = |time: f32, normal: Vector, actor: Option<ObjectId>| {
-            if time < best.time {
-                best = MoveHit { time, normal, actor };
-            }
-        };
+        let skip_losing_tests = touches.is_none() && phase.is_none() && !self.diagnostics.count_work;
         let mut flags = move_trace_flags(self.store.flag_of(mover, Prop::bCollideActors), world);
         if actors == SweepActors::AllButPawns {
             flags &= !trace::PAWNS;
         }
-        let blocks_traces = if extent == Vector::ZERO { Prop::bBlockZeroExtentTraces } else { Prop::bBlockNonZeroExtentTraces };
+        // The candidate list already checks bBlockNonZeroExtentTraces.
+        // Shape queries below populate caches and do not write actor properties.
+        let check_zero_extent = extent == Vector::ZERO;
         if actors != SweepActors::None && flags != 0 {
             let (low, high) = ([0, 1, 2].map(|i| start[i].min(end[i])), [0, 1, 2].map(|i| start[i].max(end[i])));
             let (nearby, total39) = self.sweep_entries39([low[0], low[1]], [high[0], high[1]], radius);
             self.count(crate::profiling::Work::Sweep);
             self.count_n(crate::profiling::Work::SweepCandidate, total39);
-            let blocking = self.blocking(mover);
+            // Most probes only see the floor or actors outside the swept box.
+            // Read the mover flags once, only when a candidate survives.
+            let mut blocking = None;
+            let mesh_growth = Vector::new(radius + 1.0, radius + 1.0, height + 1.0);
             for other in nearby.iter().map(|e| e.actor) {
                 self.count(crate::profiling::Work::SweepBlockingCandidate);
                 if other == mover {
                     continue;
                 }
                 let bounds = self.placed_bounds(other);
+                // Dynamic times are clamped to at least zero. Preserve lazy
+                // bounds/shape population, including cached missing meshes.
+                let cannot_win = skip_losing_tests && best.time == 0.0;
+                if cannot_win && bounds.is_none() {
+                    continue;
+                }
                 let read_cylinder = |vm: &Self| (
                     vm.store.vector(other, Prop::Location),
                     radius + vm.store.float_of(other, Prop::CollisionRadius),
@@ -81,8 +88,7 @@ impl<L: LoaderRef> Vm<L> {
                 );
                 let mut cylinder = None;
                 let (min, max) = if let Some((min, max)) = bounds {
-                    let grow = Vector::new(radius + 1.0, radius + 1.0, height + 1.0);
-                    (min - grow, max + grow)
+                    (min - mesh_growth, max + mesh_growth)
                 } else {
                     let (centre, r, h) = read_cylinder(self);
                     cylinder = Some((centre, r, h));
@@ -96,13 +102,14 @@ impl<L: LoaderRef> Vm<L> {
                 if self.in_owner_chain(mover, other)
                     || self.store.is_deleted(other)
                     || !self.store.flag_of(other, Prop::bCollideActors)
-                    || !self.store.flag_of(other, blocks_traces)
+                    || (check_zero_extent && !self.store.flag_of(other, Prop::bBlockZeroExtentTraces))
                     || !self.should_trace(other, Some(mover), flags)
                     || (ignore_bases && self.is_based_on(mover, other))
                 {
                     continue;
                 }
-                let blocks = blocking.blocked_by(self.blocking(other)) && self.class_blocks(other, mover);
+                let mover_flags = *blocking.get_or_insert_with(|| self.blocking(mover));
+                let blocks = mover_flags.blocked_by(self.blocking(other)) && self.class_blocks(other, mover);
                 if blocks && self.is_based_on(other, mover) {
                     continue;
                 }
@@ -111,6 +118,9 @@ impl<L: LoaderRef> Vm<L> {
                 }
                 self.count(crate::profiling::Work::SweepTested);
                 let shape = bounds.and_then(|_| self.fill_shape(other)).and_then(|placement| self.placed_shape(other, &placement));
+                if cannot_win {
+                    continue;
+                }
                 let hit = if let Some(shape) = shape {
                     let primitive = if shape.model { Primitive::Brush } else { Primitive::StaticMesh };
                     let back = pull_back_units(primitive, length) / length;
@@ -119,12 +129,15 @@ impl<L: LoaderRef> Vm<L> {
                     // Mesh bounds can exist even if fill_shape failed, so preserve the fallback.
                     let (centre, r, h) = cylinder.unwrap_or_else(|| read_cylinder(self));
 
-                    let inside = (start[0] - centre[0]).hypot(start[1] - centre[1]) < r && (start[2] - centre[2]).abs() < h;
+                    let inside = (start[2] - centre[2]).abs() < h
+                        && (start[0] - centre[0]).hypot(start[1] - centre[1]) < r;
                     if inside { None } else { segment_cylinder(start, end, centre, r, h).map(|hit| ((hit.time - CYLINDER_PULL_BACK).max(0.0), hit.normal)) }
                 };
                 let Some((time, normal)) = hit else { continue };
                 if blocks {
-                    consider(time, normal, Some(other));
+                    if time < best.time {
+                        best = MoveHit { time, normal, actor: Some(other) };
+                    }
                 } else if let Some(touches) = touches.as_deref_mut() {
                     touches.push(MoveHit { time, normal, actor: Some(other) });
                 }
@@ -215,6 +228,61 @@ fn pulled_back(delta: Vector, test_time: f32) -> (Vector, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_sweep_keeps_first_hit_and_preserves_touch_collection() {
+        use crate::Value;
+        use p2_test_package::{PackageBuilder, PropertyType};
+        use std::sync::Arc;
+
+        let mut package = PackageBuilder::new("Fixture");
+        let vector = package.struct_type("Vector");
+        for axis in ["X", "Y", "Z"] {
+            package.property(vector, axis, PropertyType::Float, 0);
+        }
+        let actor = package.class("Actor", None);
+        package.property(actor, "Location", PropertyType::Struct(vector), 0);
+        for name in ["CollisionRadius", "CollisionHeight"] {
+            package.property(actor, name, PropertyType::Float, 0);
+        }
+        for name in ["bCollideActors", "bBlockActors", "bBlockNonZeroExtentTraces"] {
+            package.property(actor, name, PropertyType::Bool, 0);
+        }
+        let dir = package.write_to_temp("zero-sweep").unwrap();
+        let mut loader = p2_package::Loader::new(&dir, &["*.u".into()]).unwrap();
+        loader.load_scripts().unwrap();
+        let mut vm = Vm::new(Arc::new(loader));
+        let class = vm.find_class("Fixture", "Actor").unwrap();
+        let [mover, first, second, touch] = [(0.0, true), (20.0, true), (20.0, true), (45.0, false)].map(|(x, blocks)| {
+            let id = vm.new_object(class, None);
+            vm.store.set_vector(id, Prop::Location, Vector::new(x, 0.0, 0.0));
+            vm.store.set(id, Prop::CollisionRadius, Value::Float(10.0));
+            vm.store.set(id, Prop::CollisionHeight, Value::Float(10.0));
+            vm.store.set(id, Prop::bCollideActors, Value::Bool(true));
+            vm.store.set(id, Prop::bBlockNonZeroExtentTraces, Value::Bool(true));
+            vm.store.set(id, Prop::bBlockActors, Value::Bool(blocks));
+            id
+        });
+        let sweep = Sweep { start: Vector::ZERO, delta: Vector::new(90.0, 0.0, 0.0), radius: 10.0, height: 10.0 };
+        let against = SweepAgainst::WORLD_AND_ACTORS;
+        let normal = Vector::new(-1.0, 0.0, 0.0);
+        let hit = |vm: &mut Vm<_>| {
+            let result = vm.sweep(mover, sweep, against, None);
+            (result.actor, result.time.to_bits(), result.normal)
+        };
+        assert_eq!(hit(&mut vm), (Some(first), 0, normal));
+        vm.diagnostics.count_work = true;
+        assert_eq!(hit(&mut vm), (Some(first), 0, normal));
+        vm.diagnostics.count_work = false;
+        let mut touches = Vec::new();
+        assert_eq!(vm.sweep(mover, sweep, against, Some(&mut touches)).actor, Some(first));
+        assert_eq!(touches.iter().map(|hit| hit.actor).collect::<Vec<_>>(), [Some(touch)]);
+        vm.level = Some(second);
+        let key = crate::world::SweepKey83::new(sweep.start, sweep.start + sweep.delta, sweep.radius, sweep.height, vm.level);
+        let floor = Vector::new(0.0, 0.0, 1.0);
+        vm.world.sweeps83.record(key, MoveHit { actor: vm.level, time: 0.0, normal: floor });
+        assert_eq!(hit(&mut vm), (Some(second), 0, floor));
+    }
 
     #[test]
     fn movers_and_world_geometry_follow_collide_world_alone() {

@@ -1,5 +1,4 @@
 [package]
-workspace = "../.."
 name = "p2-math"
 version = "0.5.1"
 edition.workspace = true

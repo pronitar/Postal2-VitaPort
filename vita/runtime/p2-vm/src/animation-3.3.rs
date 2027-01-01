@@ -84,11 +84,29 @@ impl<L: LoaderRef> Vm<L> {
             for (t, name) in events {
                 if *t == time {
                     if let Some(path)=name.strip_prefix("Snd33:"){
+                        // Load belongs to the first-person shotgun mesh, even
+                        // when the VM has one kicked off by an NPC inventory.
+                        // Shoot1 and DualFire deliver the separate Notify_Pump.
+                        if path.eq_ignore_ascii_case("WeaponSounds.shotgun_ejectshell")
+                            && self.store.name(sequence).eq_ignore_ascii_case("Load")
+                            && !self.player().filter(|&player| !self.store.is_deleted(player))
+                                .and_then(|player| self.store.object_of(player, crate::Prop::Pawn))
+                                .is_some_and(|pawn| !self.store.is_deleted(pawn)
+                                    && self.store.object_of(pawn, crate::Prop::Weapon) == Some(actor))
+                        {
+                            continue;
+                        }
                         let matinee = self.is_matinee_sound96(Some(actor));
+                        // The native first-person renderer moves the held mesh;
+                        // the port draws it separately from the weapon actor.
+                        let emitter = self.store.object_of(actor, "Instigator")
+                            .filter(|&pawn| !self.store.is_deleted(pawn)
+                                && self.store.object_of(pawn, "Weapon") == Some(actor))
+                            .unwrap_or(actor);
                         self.host.commands.push(crate::HostCommand::Sound(crate::PlayedSound{
-                            actor:Some(actor), matinee,sound:path.to_owned(),slot:0,volume:1.,radius:crate::natives::AUDIO_DEFAULT_RADIUS,
-                            pitch:1.,attenuate:false,no_override:false,allow_pause:true,occlusion:crate::ESoundOcclusion::of(self,Some(actor)),
-                            flashbang:None,location:None,max_priority:false
+                            actor:Some(actor), matinee,sound:path.to_owned(),slot:0,volume:self.sound_volume(),radius:crate::natives::AUDIO_DEFAULT_RADIUS,
+                            pitch:1.,attenuate:true,no_override:false,allow_pause:true,occlusion:crate::ESoundOcclusion::of(self,Some(actor)),
+                            flashbang:None,location:Some(self.store.location(emitter)),max_priority:false
                         }));
                     }else{ self.event(actor, name.as_str(), [])?; }
                 }

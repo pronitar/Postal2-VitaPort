@@ -300,7 +300,20 @@ impl<L: LoaderRef> Vm<L> {
             .filter(|_|!paused&&local416.is_none()&&!self.map_name.eq_ignore_ascii_case("intro"))
             .map(|pawn|(pawn,self.store.location(pawn)));
         let now514=self.level.map_or(0.0,|lv|self.store.float_of(lv,Prop::TimeSeconds));
+        // The snapshot includes every dynamic object in its original order.
+        // Query live bits AT the turn, not when constructing the snapshot:
+        // an earlier callback can wake any later actor in this same frame.
+        let fast020=self.diagnostics.tick_profile.is_none() && !self.diagnostics.count_work;
         for &actor in &actors {
+            if fast020 && self.store.objects.karma92.idle020(actor)
+                && self.script.states.rested_at(actor).is_some() {
+                #[cfg(any(test,debug_assertions))]
+                {
+                    let obj=self.store.object(actor);
+                    assert!(obj.rest_unlimited35 && self.script.states.rested_at(actor).is_some_and(|at|obj.written()<at));
+                }
+                continue;
+            }
             let started = self.profile_start();
             let delta = if local416.is_some_and(|pc| actor == pc
                 || (self.store.object_of(actor, Prop::Owner).is_some_and(|owner| owner==pc || Some(owner)==pawn416)

@@ -30,8 +30,45 @@ pub(super) fn mode63(s:&Session)->[u8;96]{
     }
     [0;96]
 }
+// ActivateItem gives a touching UseTrigger precedence over the selected item.
+// The PC consumes that action even if the trigger is temporarily inactive.
+pub(super) fn touching_use020(s: &Session, active_only: bool) -> Option<ObjectId> {
+    let st = &s.vm.store;
+    let pawn = st.object_of(s.player, p2_vm::Prop::Pawn)
+        .filter(|&id| !st.is_deleted(id) && st.int_of(id, p2_vm::Prop::Health) > 0)?;
+    if s.vm.paused() {
+        return None;
+    }
+    st.objects_of(pawn, p2_vm::Prop::Touching).flatten().find(|&trigger| {
+        !st.is_deleted(trigger) && st.is_a(trigger, "UseTrigger")
+            && (!active_only || st.flag_of(trigger, "bInitiallyActive"))
+    })
+}
+
+fn use_hint020(s: &mut Session) -> Option<([u8; 256], [u8; 256])> {
+    let trigger = touching_use020(s, true)?;
+    let st = &s.vm.store;
+    let Value::Str(message) = st.get(trigger, "Message")? else { return None };
+    if message.trim().is_empty() {
+        return None;
+    }
+    let section = st.name(st.object(trigger).name);
+    if s.use_labels020.as_ref().is_none_or(|(map, _)| map != &s.map) {
+        let package_root = super::retail422::packages(&s.root, s.campaign == 3);
+        let labels = super::pc510::ini65(&package_root, &format!("{}.int", s.map));
+        s.use_labels020 = Some((s.map.clone(), labels));
+    }
+    let localized = s.use_labels020.as_ref()
+        .and_then(|(_, labels)| labels.get(section, "Message"))
+        .map(|line| line.trim().trim_matches('"').trim())
+        .filter(|line| !line.is_empty() && !line.chars().any(char::is_control))
+        .map_or([0; 256], field);
+    Some((field(&message), localized))
+}
+
 impl Status{
     pub fn capture(s:&mut Session)->Self{
+        let use_hint = use_hint020(s);
         let mut pickup=[0;48];let mut message=[0;256];
         if let Some((receiver,id))=s.vm.hud_pickup42.take()
             && receiver==s.player && s.post_load_frames==0
@@ -155,6 +192,11 @@ impl Status{
             out.first=string(st.get(item,"Hint1"));
             // Single-line hints reuse the unused second line for the translation key.
             out.second=field(st.name(st.object(item).class_name));
+        }
+        if let Some((message, localized)) = use_hint && !matches!(out.hint, 1 | 3) {
+            out.hint = 6;
+            out.first = message;
+            out.second = localized;
         }
         out
     }

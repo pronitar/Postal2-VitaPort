@@ -122,13 +122,15 @@ static inline unsigned diffuse76(unsigned tone,unsigned ambient){
     return (t*255u+14u)/28u+indirect;
 }
 static unsigned tint_source77(unsigned color,unsigned light){
+    if((light&0xe000u)==0xa000u || (light&0xc000u)==0xc000u){
+        static const unsigned tone[8]={0,5,21,47,83,130,187,255};
+        return (color&0xff000000u) | tone[light&7u] | (tone[(light>>3)&7u]<<8) | (tone[(light>>6)&7u]<<16);
+    }
     if(light&0x8000u){
         unsigned rgb=color&0xff000000u;
         for(unsigned k=0;k<3;k++){
             unsigned l=(light>>(3*k))&7u;
-            unsigned y=((light&7u)*3u+((light>>3)&7u)*6u+((light>>6)&7u)+5u)/10u;
-            /* Low light DXT1 chroma is too coarse for full saturation at 3 bits. */
-            unsigned tone=y<=3?(3*y+l):(2*y+2*l);
+            unsigned tone=4*l;
             unsigned ambient=(color>>(8*k))&255u;
             rgb|=diffuse76(tone,ambient)<<(8*k);
         }
@@ -143,6 +145,31 @@ static unsigned tint_source77(unsigned color,unsigned light){
         out|=(unsigned)fminf(255.f,fmaxf(v,0.f))<<(8*k);
     }
     return out;
+}
+
+// Sample nearby authored world lighting once when W22 is created.
+// tint_source77 already returns the decoded RGB used by the renderer.
+static unsigned glass_light020(Vec3 point){
+    float weight=0.f,rgb[3]={0};
+    for(unsigned i=0;i<ng;i++){
+        const Batch *batch=groups+i;
+        if(batch->first>=horizon_bsp412||(illum57[i]&0xc000u)!=0xc000u||leaf_mask24[batch->mat])continue;
+        Vec3 d=subtract(point,batch->mid);
+        float distance=dot(d,d);
+        if(distance>256.f*256.f)continue;
+        float local=4096.f/(4096.f+distance);
+        local*=local;
+        unsigned tint=tint_source77(0xff000000u,illum57[i]);
+        for(unsigned channel=0;channel<3;channel++)rgb[channel]+=local*((tint>>(8*channel))&255u);
+        weight+=local;
+    }
+    if(weight<=0.f)return 0xffffffffu;
+    unsigned tint=0xff000000u;
+    for(unsigned channel=0;channel<3;channel++){
+        unsigned c=(unsigned)(fminf(255.f,rgb[channel]/weight)+.5f);
+        tint|=c<<(8*channel);
+    }
+    return tint;
 }
 
 /* Join only shared, coplanar BSP edges of a single material. Never merge
@@ -173,7 +200,7 @@ static void planar61(unsigned solid){
     for(unsigned i=0;i<ng;i++){
         const Batch *b=groups+i;
         s[i].parent=i;
-        if(!(illum57[i]&0x8000)||b->first>=solid)continue;
+        if((illum57[i]&0xfe00u)!=0x8000u||b->first>=solid)continue;
         for(unsigned j=b->first;j<b->first+b->n&&j<solid;j++){
             const vita2d_texture_vertex *v=face600(j);
             Vec3 norm=normal61(v);float length=dot(norm,norm);
@@ -201,18 +228,15 @@ static void planar61(unsigned solid){
             }
         }
     }
-    for(unsigned i=0;i<ng;i++)if(illum57[i]&0x8000u){
+    for(unsigned i=0;i<ng;i++)if((illum57[i]&0xfe00u)==0x8000u){
         Sum61 *v=s+root61(s,i);
         unsigned w=groups[i].n,a=illum57[i];
         v->n+=w;v->r+=w*(a&7);v->g+=w*((a>>3)&7);v->b+=w*((a>>6)&7);
     }
-    for(unsigned i=0;i<ng;i++)if(illum57[i]&0x8000u){
+    for(unsigned i=0;i<ng;i++)if((illum57[i]&0xfe00u)==0x8000u){
         Sum61 *v=s+root61(s,i);unsigned n=v->n;
         if(!n)continue;
         unsigned r=(v->r+n/2)/n,g=(v->g+n/2)/n,b=(v->b+n/2)/n;
-        /* One 3-bit step is quantization noise, particularly in dark rooms. */
-        if(abs((int)r-(int)g)<=1&&abs((int)g-(int)b)<=1&&abs((int)r-(int)b)<=1)
-            r=g=b=(r+g+b+1)/3;
         illum57[i]=0x8000u|r|(g<<3)|(b<<6);
     }
     free(table);free(s);

@@ -112,6 +112,7 @@ impl<L: LoaderRef> Vm<L> {
         let count=self.compiled.iter().flatten().count();
         self.compiled=Vec::new();
         self.script.lookups.ticks48=Vec::new();
+        self.script.lookups.probed_events = Vec::new();
         count
     }
     pub fn side_bytes600(&self)->usize{

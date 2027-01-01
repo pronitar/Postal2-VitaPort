@@ -136,7 +136,22 @@ impl<L: LoaderRef> Vm<L> {
         values: Vec<Value>,
         outs: Vec<(usize, Place)>,
     ) -> Result<Option<Value>, Error> {
-        let (value, mut params) = self.run(function, context, class, values)?;
+        let (mut value, mut params) = self.run(function, context, class, values)?;
+        // The stock vehicle explosion probes downward for a recovery surface. If the hit
+        // came from below, its upward trace can instead find the underside of a slab.
+        // Treat that one BSP hit as a miss, before the script executes SetLocation.
+        if frame.function.hook == Some(crate::script_hooks::ScriptHook::VehicleGroundRecovery020)
+            && function.native_id == Some(crate::native_id::Native::Trace)
+            && let (Some(actor), Some(Value::Object(Some(hit)))) = (context, value.as_ref())
+            && Some(*hit) == self.level && self.store.is_a(actor, "CarExplodable")
+            && let [_, Value::Vector(normal), Value::Vector(end), Value::Vector(start), Value::Bool(false), ..] = params.as_slice()
+            && normal.z < -0.5 && start.z < end.z && start.x == end.x && start.y == end.y
+            && *end == self.store.location(actor)
+        {
+            params[..2].fill(Value::Vector(p2_math::Vector::ZERO));
+            if let Some(material @ Value::Object(_)) = params.get_mut(6) { *material = Value::Object(None); }
+            value = Some(Value::Object(None));
+        }
         for &(position, place) in outs.iter().rev() {
             if let Some(value) = params.get_mut(position) {
                 self.write_place(frame, &place, std::mem::replace(value, Value::Map));

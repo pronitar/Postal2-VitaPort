@@ -131,6 +131,47 @@ fn blend_bone(base: &mut LocalBone, over: &LocalBone, alpha: f32) {
     *base = (rotation, [0, 1, 2].map(|i| base.1[i] + (over.1[i] - base.1[i]) * alpha));
 }
 
+
+/// A higher layer only affects a subtree. Never sample outside it.
+/// Keep the original normalization even for missing tracks and alpha == 0/1.
+#[inline]
+pub fn blend_sampled015(
+    base: &mut [LocalBone],
+    tracks: &[Option<usize>],
+    parents: &[usize],
+    start: Option<usize>,
+    alpha: f32,
+    tween: Option<(&[LocalBone], f32)>,
+    pose_len: usize,
+    mut sample: impl FnMut(usize, usize) -> LocalBone,
+) {
+    let n=base.len().min(parents.len()).min(pose_len).min(tracks.len());
+    let start=start.filter(|&s|s<parents.len()).unwrap_or(0);
+    if start>=n {return}
+    let mut local=[false; 128];
+    let mut extra;
+    let active = if n<=local.len() {&mut local[..n]} else {
+        extra=vec![false;n];
+        &mut extra[..]
+    };
+    let alpha=alpha.clamp(0.0,1.0);
+    let tween=tween.filter(|(src,_)|src.len()==pose_len).map(|(src,w)|(src,w.clamp(0.0,1.0)));
+    for i in start..n {
+        let p=parents[i];
+        if i!=start && (p>=i || !active[p]) {continue}
+        active[i]=true;
+        let over = if let Some(track)=tracks[i] {
+            let at=sample(i,track);
+            if let Some((from,weight))=tween {
+                let mut mixed=from[i];
+                blend_bone(&mut mixed,&at,weight);
+                mixed
+            } else {at}
+        } else {base[i]};
+        blend_bone(&mut base[i],&over,alpha);
+    }
+}
+
 pub fn tween_pose(from: &[LocalBone], pose: &mut [LocalBone], weight: f32) {
     if from.len() != pose.len() {
         return;

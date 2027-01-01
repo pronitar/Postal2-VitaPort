@@ -28,14 +28,14 @@ function Pack-PublicVpk {
         'live417-startup.png' = 'sce_sys/livearea/contents/startup.png'
         'live417-template.xml' = 'sce_sys/livearea/contents/template.xml'
     }
-    $archive = 'postal2-vita-0.1.3-public.vpk'
+    $archive = 'postal2-vita-0.2.0-public.vpk'
     $assetArgs = foreach ($name in $entries.Keys) {
         Copy-Item -LiteralPath (Join-Path $assets $name) -Destination $name -Force
         '-a'
         "$name=$($entries[$name])"
     }
     Invoke-BuildTool (Join-Path $vitaTools 'vita-pack-vpk.exe') (
-        @('-s','param-runtime-0.1.3.sfo','-b','eboot-runtime-0.1.3.bin') + @($assetArgs) + @($archive)
+        @('-s','param-runtime-0.2.0.sfo','-b','eboot-runtime-0.2.0.bin') + @($assetArgs) + @($archive)
     )
     Get-FileHash -LiteralPath $archive -Algorithm SHA256
 }
@@ -81,21 +81,21 @@ foreach($want in '__wrap_sceCtrlPeekBufferPositive','__wrap_sceTouchPeek','pad82
 }
 Push-Location -LiteralPath $buildDir
 try {
-    Invoke-BuildTool (Join-Path $vitaTools 'vita-elf-create.exe') @('-s',$elfPath,'raw-runtime-0.1.3.velf')
-    Invoke-BuildTool (Join-Path $vitaTools 'vita-make-fself.exe') @('-s','raw-runtime-0.1.3.velf','pad-0.1.3-test.bin')
+    Invoke-BuildTool (Join-Path $vitaTools 'vita-elf-create.exe') @('-s',$elfPath,'raw-runtime-0.2.0.velf')
+    Invoke-BuildTool (Join-Path $vitaTools 'vita-make-fself.exe') @('-s','raw-runtime-0.2.0.velf','pad-0.2.0-test.bin')
     $rela = Join-Path $vitaTools 'psp2rela.exe'
-    Invoke-BuildTool $rela @('-src=raw-runtime-0.1.3.velf','-dst=compact-0.1.3.velf')
-    Invoke-BuildTool 'node.exe' @((Join-Path $PSScriptRoot 'expand-relocs-3.1b.cjs'),'compact-0.1.3.velf','runtime-0.1.3.velf')
-    $optimizedPath = (Resolve-Path -LiteralPath 'runtime-0.1.3.velf').Path
+    Invoke-BuildTool $rela @('-src=raw-runtime-0.2.0.velf','-dst=compact-0.2.0.velf')
+    Invoke-BuildTool 'node.exe' @((Join-Path $PSScriptRoot 'expand-relocs-3.1b.cjs'),'compact-0.2.0.velf','runtime-0.2.0.velf')
+    $optimizedPath = (Resolve-Path -LiteralPath 'runtime-0.2.0.velf').Path
     $optimized = [IO.File]::ReadAllBytes($optimizedPath)
     [Array]::Clear($optimized, 32, 4)
     [Array]::Clear($optimized, 46, 6)
     [IO.File]::WriteAllBytes($optimizedPath, $optimized)
-    $original = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'raw-runtime-0.1.3.velf').Path)
+    $original = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'raw-runtime-0.2.0.velf').Path)
     $textAddress = [BitConverter]::ToUInt32($original, 60).ToString('X8')
     $dataAddress = [BitConverter]::ToUInt32($original, 92).ToString('X8')
-    Invoke-BuildTool $rela @('-src=runtime-0.1.3.velf','-dst=verify-runtime-0.1.3.elf','-static_mode',"-text_addr=$textAddress","-data_addr=$dataAddress")
-    $replayed = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'verify-runtime-0.1.3.elf').Path)
+    Invoke-BuildTool $rela @('-src=runtime-0.2.0.velf','-dst=verify-runtime-0.2.0.elf','-static_mode',"-text_addr=$textAddress","-data_addr=$dataAddress")
+    $replayed = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath 'verify-runtime-0.2.0.elf').Path)
     foreach ($segment in 0,1) {
         $header = 52 + 32 * $segment
         $start = [BitConverter]::ToInt32($original,$header + 4)
@@ -108,8 +108,8 @@ try {
         Write-Output "Verified segment $segment ($length bytes)"
     }
 
-    Invoke-BuildTool (Join-Path $vitaTools 'vita-make-fself.exe') @('-s','runtime-0.1.3.velf','eboot-runtime-0.1.3.bin')
-    Invoke-BuildTool (Join-Path $vitaTools 'vita-mksfoex.exe') @('-s','APP_VER=00.13','-s','TITLE_ID=PVRT00020','Postal 2','param-runtime-0.1.3.sfo')
+    Invoke-BuildTool (Join-Path $vitaTools 'vita-make-fself.exe') @('-s','runtime-0.2.0.velf','eboot-runtime-0.2.0.bin')
+    Invoke-BuildTool (Join-Path $vitaTools 'vita-mksfoex.exe') @('-s','APP_VER=00.26','-s','TITLE_ID=PVRT00020','Postal 2','param-runtime-0.2.0.sfo')
     Pack-PublicVpk
 } finally {
     Pop-Location

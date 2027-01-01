@@ -48,6 +48,7 @@ typedef struct {
 } Status42;
 _Static_assert(sizeof(Status42)==1104,"HUD ABI");
 static Status42 state42;
+static float scene_clock016(void){return state42.clock;}
 static struct {char key[48],text[256];} localized42[512];
 static unsigned translations42,base42;
 static vita2d_texture *extra42;
@@ -72,6 +73,7 @@ static void bindings61(char *dst,size_t cap,const char *s){
         {"%KEY_GameOverRestart%","X"},
         {"%KEY_UseZipper%",L27("нижний правый угол экрана","lower right corner")},
         {"%KEY_ToggleToHands%",L27("значок оружия","weapon icon")},
+        /* The same key token is used in the map and its Russian .int. */
         {"%KEY_InventoryActivate%",L27("треугольник","Triangle")},
         {"%KEY_ThrowWeapon%",L27("вниз на крестовине","D-pad Down")},
         {"%KEY_ThrowPowerup%",L27("вверх на крестовине","D-pad Up")},
@@ -694,6 +696,27 @@ static void slot26(const char *name,int inventory,float center,float top){
     float y=inventory?top+11.33333f+state42.offset*s->oh:top+36.26667f-h*.5f;
     tile26(lookup,x,y,w,h,0xffdcdcdc);
 }
+static void cop_hint010b(float right,float y,const char *message){
+    static const char throw_weapon[]="%KEY_ThrowWeapon%";
+    char source[768],text[768];
+    const char *token=strstr(message,throw_weapon);
+    if(token&&strlen(message)<sizeof source){
+        const size_t prefix=(size_t)(token-message);
+        memcpy(source,message,prefix);
+        source[prefix]='\x1f';
+        strcpy(source+prefix+1,token+sizeof throw_weapon-1);
+        bindings61(text,sizeof text,source);
+        char *button=strchr(text,'\x1f');
+        if(button&&strlen(text)+3<sizeof text){
+            // FontInfo reserves four spaces before overlaying the button texture.
+            memmove(button+4,button+1,strlen(button+1)+1);
+            memset(button,' ',4);
+            if(hud_hint_draw010b(right,y,text,button))return;
+        }
+    }
+    bindings61(text,sizeof text,message);
+    if(*text)hud_hint010b(right,y,text);
+}
 static void draw_status42(void){
     if(state42.armor>0){
         char text[16];snprintf(text,sizeof text,"%d",state42.armor);
@@ -703,11 +726,16 @@ static void draw_status42(void){
         for(char *p=text;*p;p++){char key[16];snprintf(key,sizeof key,"f19_%u",(unsigned char)*p);Sprite22 *g=sprite22(key);if(g)width+=g->w;}
         number26(text,864.5f-27.2f+width*.5f,259.88f,19);
     }
+    const float wanted_left=874.93f;
     if(state42.wanted>0){
-        tile26("icon_inv_badge",874.93f,287.41f,45.333f,45.333f,0xffdcdcdc);
+        tile26("icon_inv_badge",wanted_left,287.41f,45.333f,45.333f,0xffdcdcdc);
         tile26("icon_inv_badge_slider",882.19f,326.4f,31.779f*state42.wanted,2.833f,0xffdcdcdc);
     }
-    if(state42.hint==5){
+    if(state42.hint==6){
+        char line[768];
+        bindings61(line,sizeof line,english27||!state42.second[0]?state42.first:state42.second);
+        if(*line)inventory_hint93c(0,line);
+    }else if(state42.hint==5){
         for(int i=0;i<2;i++){
             char line[768];
             bindings61(line,sizeof line,i?state42.second:state42.first);
@@ -717,16 +745,23 @@ static void draw_status42(void){
         char key[56],line[768];
         snprintf(key,sizeof key,"%.47s.offer",state42.second);
         bindings61(line,sizeof line,localized_text42(key,state42.first));
-        if(*line)caption27(822,135,19,710,1,0xff0a0ab4,line,1);
+        if(*line)inventory_hint93c(0,line);
     }else if(state42.hint)for(int i=0;i<(state42.hint==3?1:2);i++){
         char key[56];snprintf(key,sizeof key,"%s.%d",state42.class_name,state42.hint+i);
         const char *fallback=i?state42.second:state42.first;
         const char *msg=localized_text42(key,fallback);
-        if(!english27&&msg==fallback&&*fallback&&(state42.hint==3||strstr(fallback,"%KEY_ThrowWeapon%")))
-            msg=localized_text42(state42.hint==3?"p2weapon.3":"p2weapon.1",fallback);
-        char expanded61[768];
-        bindings61(expanded61,sizeof expanded61,msg);msg=expanded61;
-        if(*msg)caption27(840,292+i*25,19,700,1,0xff0a0ab4,msg,1);
+        if(!english27&&msg==fallback&&*fallback){
+            if(state42.hint==1&&(!strcasecmp(state42.class_name,"HandsWeaponLeft")
+               ||!strcasecmp(state42.class_name,"HandsWeaponSS")
+               ||!strcasecmp(state42.class_name,"P2EHandsWeapon")))
+                msg=localized_text42(i?"handsweapon.2":"handsweapon.1",fallback);
+            if(msg==fallback&&(state42.hint==3||(!i&&strstr(fallback,"%KEY_ThrowWeapon%"))))
+                msg=localized_text42(state42.hint==3?"p2weapon.3":"p2weapon.1",fallback);
+        }
+        // P2HUD.DrawPlayerWantedStatus uses the badge left edge, then
+        // adds Scale * (WantedBar.USize / 7). The 4/7 integer term is zero.
+        const float y=floorf(544.f*(.570f+(i?0.f:-.030f)))-1.f;
+        if(*msg)cop_hint010b(wanted_left,y,msg);
     }
     float fade=clamp((expire42-state42.clock)/3.f,0.f,1.f);
     if(fade>0&&pickup42[0]){

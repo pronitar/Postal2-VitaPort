@@ -139,8 +139,22 @@ impl<L: LoaderRef> Vm<L> {
         errors
     }
 
+    // Explicit recovery writes still use GameInfo.SaveGame and the native writer.
+    // Keep the exception local to that invocation, including its error path.
+    pub fn with_manual_autosave014<T>(&mut self, save: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.manual_autosave014, true);
+        let result = save(self);
+        self.manual_autosave014 = previous;
+        result
+    }
+
     pub(crate) fn save_game(&mut self, slot: i32) -> Result<bool, Error> {
         if self.level.is_none() {
+            return Ok(false);
+        }
+        if slot == 21 && !self.manual_autosave014 && self.autosave_allowed014.is_some_and(|check| !check()) {
+            // Return failure to prevent GameInfo from publishing metadata for an unwritten slot.
+            self.host.last_native511 = None;
             return Ok(false);
         }
         self.finish_save78(true);

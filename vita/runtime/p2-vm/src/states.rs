@@ -166,6 +166,30 @@ impl EventKey for Event {
     }
 }
 
+const EVENT_CACHE_SLOTS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EventCacheKey {
+    class: ClassId,
+    state: Option<(PackageId, usize)>,
+    name: NameId,
+    probe: u32,
+}
+
+impl EventCacheKey {
+    fn slot(self) -> usize {
+        let state = self.state.map_or(0, |(_, export)| export);
+        let hash = (self.class.0 as usize).wrapping_mul(37)
+            ^ state.wrapping_mul(13) ^ (self.name.0 as usize).wrapping_mul(101);
+        hash & (EVENT_CACHE_SLOTS - 1)
+    }
+}
+
+pub(crate) struct EventCacheEntry {
+    key: EventCacheKey,
+    function: Option<Arc<Function>>,
+}
+
 const MAX_STATEMENTS: usize = 10_000;
 const MAX_STATE_CHANGES: usize = 5;
 
@@ -185,10 +209,25 @@ pub(crate) struct States {
     pub in_end_state: FxHashSet<ObjectId>,
     pub changed: FxHashSet<ObjectId>,
     generations: u32,
+    mutation_revision: u64,
     rested: Vec<u64>,
 }
 
 impl States {
+    fn probe_disabled(&self, object: ObjectId, bit: u32) -> bool {
+        self.probes_disabled.get(&object).is_some_and(|mask| mask & (1u64 << bit) != 0)
+    }
+
+    // Code can mutate many actors. Re-read this actor only after a structural
+    // change, retaining the generation check for nested callbacks and deletion.
+    fn still_running(&self, object: ObjectId, generation: u32, revision: &mut u64) -> bool {
+        if *revision == self.mutation_revision {
+            return true;
+        }
+        *revision = self.mutation_revision;
+        self.of(object).map(|state| state.generation) == Some(generation)
+    }
+
     pub(crate) fn of(&self, object: ObjectId) -> Option<&ObjectState> {
         self.objects.get(object.0 as usize)?.as_deref()
     }
@@ -220,6 +259,7 @@ impl States {
     }
 
     pub(crate) fn enter(&mut self, object: ObjectId, entry: ObjectState) {
+        self.mutation_revision = self.mutation_revision.wrapping_add(1);
         self.stir(object);
         let index = object.0 as usize;
         if self.keys.len() <= index {
@@ -238,8 +278,10 @@ impl States {
         if let Some(key) = self.keys.get_mut(object.0 as usize) {
             *key = 0;
         }
-        if let Some(entry) = self.objects.get_mut(object.0 as usize) {
-            *entry = None;
+        if let Some(entry) = self.objects.get_mut(object.0 as usize)
+            && entry.take().is_some()
+        {
+            self.mutation_revision = self.mutation_revision.wrapping_add(1);
         }
     }
 
@@ -391,29 +433,42 @@ impl<L: LoaderRef> Vm<L> {
 
     pub fn tick(&mut self, object: ObjectId, delta: f32) -> Result<(), Error> {
         let mut budget = MAX_STATEMENTS;
-        let waiting = self.script.states.of(object).is_some_and(|s| s.finish_anim.is_some() || s.finish_interpolation.is_some() || s.latent_move.is_some());
-        if waiting && !self.poll_latents(object, delta)? {
+        let Some(entry) = self.script.states.of(object) else {
+            // of_mut also clears the resting stamp for actors without a state.
+            self.script.states.stir(object);
             return Ok(());
-        }
-        let Some(entry) = self.script.states.of_mut(object) else { return Ok(()) };
-        if entry.sleep > 0.0 {
-            entry.sleep -= delta;
+        };
+        let waiting = entry.finish_anim.is_some() || entry.finish_interpolation.is_some() || entry.latent_move.is_some();
+        let mut resume = if !waiting && !(entry.sleep > 0.0) {
+            let resume = (entry.code, entry.code_state, entry.generation);
+            self.script.states.stir(object);
+            resume
+        } else {
+            if waiting && !self.poll_latents(object, delta)? {
+                return Ok(());
+            }
+            // A latent callback can replace the active state.
+            let Some(entry) = self.script.states.of_mut(object) else { return Ok(()) };
             if entry.sleep > 0.0 {
-                return Ok(());
+                entry.sleep -= delta;
+                if entry.sleep > 0.0 {
+                    return Ok(());
+                }
+                entry.sleep = 0.0;
             }
-            entry.sleep = 0.0;
-        }
-        let mut changes = 0;
-        loop {
-            if changes == MAX_STATE_CHANGES {
-                return Ok(());
+            (entry.code, entry.code_state, entry.generation)
+        };
+        for change in 0..MAX_STATE_CHANGES {
+            if change != 0 {
+                let Some(entry) = self.script.states.of(object) else { return Ok(()) };
+                resume = (entry.code, entry.code_state, entry.generation);
             }
-            changes += 1;
-            let Some((start, code_state, generation)) = self.script.states.of(object).map(|s| (s.code, s.code_state, s.generation)) else { return Ok(()) };
+            let (start, code_state, generation) = resume;
             let Some(mut pc) = start else { return Ok(()) };
             let code = self.load_function(code_state.0, code_state.1)?;
             let mut frame = self.state_frame(&code, object)?;
             let compiled = self.compiled(&code);
+            let mut revision = self.script.states.mutation_revision;
             let replaced = loop {
                 if pc >= code.statements.len() {
                     break false;
@@ -427,7 +482,7 @@ impl<L: LoaderRef> Vm<L> {
                 budget = left;
                 self.script.latent = Latent::default();
                 let flow = self.exec_statement(&mut frame, &compiled, pc)?;
-                if self.script.states.of(object).map(|s| s.generation) != Some(generation) {
+                if !self.script.states.still_running(object, generation, &mut revision) {
                     break true;
                 }
                 match flow {
@@ -454,6 +509,7 @@ impl<L: LoaderRef> Vm<L> {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     fn poll_latents(&mut self, object: ObjectId, delta: f32) -> Result<bool, Error> {
@@ -595,12 +651,46 @@ impl<L: LoaderRef> Vm<L> {
         self.call(&function, Some(object), class, args)
     }
 
-    fn event_function(&mut self, object: ObjectId, name: impl EventKey) -> Result<Option<(Arc<Function>, ClassId)>, Error> {
+    fn event_function(&mut self, object: ObjectId, event: impl EventKey) -> Result<Option<(Arc<Function>, ClassId)>, Error> {
         self.count(crate::profiling::Work::Event);
-        let (name, probe) = name.resolve(self);
-        if let Some(bit) = probe
-            && !self.is_probing(object, bit)?
+        let (name, probe) = event.resolve(self);
+        let Some(bit) = probe else { return self.resolve_event_function(object, name) };
+        // Tick has its own cache and the work counters require the original lookup.
+        if self.diagnostics.count_work || bit == crate::enums::EProbe::Tick as u32 {
+            return self.probed_event_function(object, name, bit);
+        }
+        let Some(class) = self.store.object(object).class else { return Ok(None) };
+        let state = self.script.states.of(object).map(|s| s.state);
+        let key = EventCacheKey { class, state, name, probe: bit };
+        let slot = key.slot();
+        if let Some(entries) = self.script.lookups.probed_events.get(slot)
+            && let Some(entry) = entries.iter().flatten().find(|entry| entry.key == key)
         {
+            return Ok(entry.function.as_ref()
+                .filter(|_| !self.script.states.probe_disabled(object, bit))
+                .map(|function| (Arc::clone(function), class)));
+        }
+
+        let enabled = self.is_probing(object, bit)?;
+        let result = if enabled { self.resolve_event_function(object, name)? } else { None };
+        // A disabled probe belongs to one instance, not to the class/state.
+        if enabled || !self.script.states.probe_disabled(object, bit) {
+            let entries = &mut self.script.lookups.probed_events;
+            if entries.is_empty() {
+                entries.resize_with(EVENT_CACHE_SLOTS, || [None, None]);
+            }
+            let [fresh, older] = &mut entries[slot];
+            *older = fresh.take();
+            *fresh = Some(EventCacheEntry {
+                key,
+                function: result.as_ref().map(|(function, _)| Arc::clone(function)),
+            });
+        }
+        Ok(result)
+    }
+
+    fn probed_event_function(&mut self, object: ObjectId, name: NameId, bit: u32) -> Result<Option<(Arc<Function>, ClassId)>, Error> {
+        if !self.is_probing(object, bit)? {
             self.count(crate::profiling::Work::EventNotProbed);
             return Ok(None);
         }
@@ -749,6 +839,7 @@ impl States{
         SaveStates78{active,disabled:self.probes_disabled.clone()}
     }
     pub(crate) fn restore78(&mut self,v:SaveStates78){
+        self.mutation_revision = self.mutation_revision.wrapping_add(1);
         self.probes_disabled=v.disabled;
         self.objects.resize_with(v.active.last().map_or(0,|(i,_)|i+1),||None);
         for (i,s) in v.active{self.objects[i]=Some(Box::new(s));}

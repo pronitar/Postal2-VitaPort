@@ -46,8 +46,9 @@ impl World {
         let inertia: f32 = parts.iter().map(|p| p.mass * (p.center - centre).length_squared()).sum();
         let lever = at_body.and_then(|b| parts.iter().find(|p| p.id == b)).map_or(Vector::ZERO, |p| p.center - centre);
         let spin = if inertia > 1e-6 { lever.cross(j) / inertia } else { Vector::ZERO };
+        let mut checked_pile = None;
         for p in parts {
-            self.push(p.id, (j / total + spin.cross(p.center - centre)) * p.mass, None);
+            self.push_part(p.id, (j / total + spin.cross(p.center - centre)) * p.mass, None, &mut checked_pile);
         }
     }
 
@@ -83,9 +84,10 @@ impl World {
         }
         let entry_impulse = aim * kick * entry_mass;
         let each = if hit.throw.is_none() { (j - entry_impulse) / total } else { whole };
-        self.push(parts[entry].id, entry_impulse, Some(point));
+        let mut checked_pile = None;
+        self.push_part(parts[entry].id, entry_impulse, Some(point), &mut checked_pile);
         for p in &parts {
-            self.push(p.id, each * p.mass, None);
+            self.push_part(p.id, each * p.mass, None, &mut checked_pile);
         }
     }
 
@@ -94,7 +96,11 @@ impl World {
     }
 
     pub(crate) fn push(&mut self, id: BodyId, impulse: Vector, at: Option<Vector>) {
-        self.wake(id);
+        self.push_part(id, impulse, at, &mut None);
+    }
+
+    fn push_part(&mut self, id: BodyId, impulse: Vector, at: Option<Vector>, checked_pile: &mut Option<usize>) {
+        self.wake_part(id, checked_pile);
         let Some(body) = self.bodies.get_mut(id.0) else { return };
         match at {
             Some(point) => body.apply_impulse_at_point(impulse, point, true),
@@ -143,9 +149,13 @@ mod tests {
     use crate::{JointLimit, JointParams, PartParams, RagdollParams, Shape};
 
     fn corpse(world: &mut World) -> Vec<BodyId> {
+        corpse_at(world, 0.0)
+    }
+
+    fn corpse_at(world: &mut World, y: f32) -> Vec<BodyId> {
         let part = |x: f32| PartParams {
             shapes: vec![Shape::Capsule([0.0; 3].into(), [40.0, 0.0, 0.0].into(), 5.0)],
-            location: [x, 0.0, 0.0].into(),
+            location: [x, y, 0.0].into(),
             rotation: [0.0, 0.0, 0.0, 1.0],
             mass: 0.1,
             center_of_mass: [20.0, 0.0, 0.0].into(),
@@ -174,6 +184,41 @@ mod tests {
 
     fn momentum(world: &World, bodies: &[BodyId]) -> Vector {
         bodies.iter().map(|&b| Vector::from_array(world.velocity(b).unwrap().into()) * world.mass(b).unwrap()).sum()
+    }
+
+    #[test]
+    fn batched_impulses_wake_the_same_pile_and_keep_impulse_order() {
+        let run = |batch: bool| {
+            let mut world = World::new([0.0; 3].into());
+            let struck = corpse_at(&mut world, 0.0);
+            let adjacent = corpse_at(&mut world, 11.0);
+            let far_side = corpse_at(&mut world, 22.0);
+            let separate = corpse_at(&mut world, 50.0);
+            let all: Vec<_> = [&struck, &adjacent, &far_side, &separate].into_iter().flatten().copied().collect();
+            world.step(crate::STEP);
+            for _ in 0..2 {
+                for &id in &all {
+                    world.sleep(id);
+                }
+                let mut checked_pile = None;
+                for (i, &id) in struck.iter().chain(&struck[..1]).enumerate() {
+                    if !batch {
+                        checked_pile = None;
+                    }
+                    let impulse = Vector::new(0.13, i as f32 - 0.5, 0.33);
+                    let point = (i == 0).then_some(Vector::new(5.0, 4.0, 2.0));
+                    world.push_part(id, impulse, point, &mut checked_pile);
+                }
+                assert!(struck.iter().chain(&adjacent).chain(&far_side).all(|&id| !world.is_sleeping(id)));
+                assert!(separate.iter().all(|&id| world.is_sleeping(id)));
+            }
+            let velocities: Vec<_> = all.iter().map(|id| {
+                let body = world.bodies.get(id.0).unwrap();
+                (body.linvel().to_array().map(f32::to_bits), body.angvel().to_array().map(f32::to_bits))
+            }).collect();
+            (world.wakes, velocities)
+        };
+        assert_eq!(run(true), run(false));
     }
 
     #[test]

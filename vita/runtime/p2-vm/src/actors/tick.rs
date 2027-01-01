@@ -20,7 +20,8 @@ impl<L: LoaderRef> Vm<L> {
         // State/animation can wake the actor without writing its property memory.
         // Match still_rests exactly, including its strict stamp comparison.
         let obj = self.store.object(actor);
-        if obj.rest_unlimited35 && self.script.states.rested_at(actor).is_some_and(|at| obj.written() < at) {
+        let rested = self.script.states.rested_at(actor);
+        if obj.rest_unlimited35 && rested.is_some_and(|at| obj.written() < at) {
 
             return Ok(());
         }
@@ -30,8 +31,8 @@ impl<L: LoaderRef> Vm<L> {
         let kinds = obj.class.map_or(0, |c| self.store.class(c).resolved.kinds());
         const ACTIVE90: u64 = (1 << Kind::Pawn as u32) | (1 << Kind::Controller as u32)
             | (1 << Kind::Mover as u32) | (1 << Kind::SceneManager as u32);
-        if (kinds & ACTIVE90 == 0 || self.script.states.rested_at(actor).is_some())
-            && self.still_rests(actor, kinds & ACTIVE90 != 0)? {
+        if (kinds & ACTIVE90 == 0 || rested.is_some())
+            && self.still_rests(actor, kinds & ACTIVE90 != 0, rested)? {
             let rate=self.store.float_of(actor,Prop::TimerRate);
             if !(rate>0.0) {
                 self.age(actor, delta, true)?;
@@ -165,6 +166,13 @@ impl<L: LoaderRef> Vm<L> {
         if life == 0.0 {
             if resting {
                 self.store.objects[actor.0 as usize].rest_unlimited35 = true;
+                // Do not defer time for heads or accessories: their original
+                // tick_interval514 bookkeeping must run even while resting.
+                let obj=self.store.object(actor);
+                if self.world.kinds514.get(obj.class_name.0 as usize)==Some(&1)
+                    && self.script.states.rested_at(actor).is_some_and(|at|obj.written()<at) {
+                    self.store.objects.karma92.mark_idle020(actor);
+                }
             }
             return Ok(false);
         }
@@ -177,9 +185,8 @@ impl<L: LoaderRef> Vm<L> {
         Ok(true)
     }
 
-    fn still_rests(&mut self, actor: ObjectId, active:bool) -> Result<bool, Error> {
-        let written = self.store.object(actor).written();
-        if self.script.states.rested_at(actor).is_some_and(|at| written < at) {
+    fn still_rests(&mut self, actor: ObjectId, active: bool, rested: Option<u64>) -> Result<bool, Error> {
+        if rested.is_some_and(|at| self.store.object(actor).written() < at) {
             return Ok(true);
         }
         let rests = !active && self.rests(actor)?;
@@ -215,27 +222,35 @@ impl<L: LoaderRef> Vm<L> {
 
     fn fps_pawn_tick(&mut self, pawn: ObjectId, delta: f32) -> Result<Option<f32>, Error> {
         debug_assert!(self.store.is_a(pawn, Kind::FPSPawn));
-        let now = self.level.map_or(0.0, |level| self.store.float_of(level, Prop::TimeSeconds));
-        let rendered = self.store.float_of(pawn, Prop::LastRenderTime);
         if let Some(controller) = self.store.object_of(pawn, Prop::Controller) {
+            let now = self.level.map_or(0.0, |level| self.store.float_of(level, Prop::TimeSeconds));
+            let rendered = self.store.float_of(pawn, Prop::LastRenderTime);
             if self.store.flag_of(controller, Prop::bStasis) {
-                if !self.store.flag_of(pawn, Prop::bSliderStasis) && rendered > 0.0 && rendered + delta >= now {
-                    self.event(controller, crate::states::Event::ComeOutOfStasis, [Value::Bool(false)])?;
+                let wake = !self.store.flag_of(pawn, Prop::bSliderStasis) && rendered > 0.0 && rendered + delta >= now;
+                if !wake {
+                    return Ok(None);
                 }
-            } else {
+                self.event(controller, crate::states::Event::ComeOutOfStasis, [Value::Bool(false)])?;
+                if self.store.flag_of(controller, Prop::bStasis) {
+                    return Ok(None);
+                }
+            } else if self.store.flag_of(pawn, Prop::bAllowStasis) {
                 let wait = self.store.float_of(pawn, Prop::TimeTillStasis);
-                if self.store.flag_of(pawn, Prop::bAllowStasis) && wait > 0.0 && now - rendered > wait && !self.store.flag_of(controller, Prop::bPendingStasis) {
+                if wait > 0.0 && now - rendered > wait && !self.store.flag_of(controller, Prop::bPendingStasis) {
                     self.store.set(controller, Prop::bPendingStasis, Value::Bool(true));
                 }
             }
-            if self.store.flag_of(controller, Prop::bStasis) {
-                return Ok(None);
+        }
+        let real_time = self.store.flag_of(pawn, Prop::bIgnoreTimeDilation)
+            || self.store.object_of(pawn, Prop::Owner).is_some_and(|owner|
+                self.store.is_a(owner, Kind::PlayerController) || self.is_player(owner));
+        if real_time {
+            let dilation = self.level.map_or(1.0, |level| self.store.float_of(level, Prop::TimeDilation));
+            if dilation > 0.0 {
+                return Ok(Some(delta / dilation));
             }
         }
-        let owner = self.store.object_of(pawn, Prop::Owner);
-        let real_time = self.store.flag_of(pawn, Prop::bIgnoreTimeDilation) || owner.is_some_and(|o| self.store.is_a(o, Kind::PlayerController) || self.is_player(o));
-        let dilation = self.level.map_or(1.0, |level| self.store.float_of(level, Prop::TimeDilation));
-        Ok(Some(if real_time && dilation > 0.0 { delta / dilation } else { delta }))
+        Ok(Some(delta))
     }
 
     pub fn tick_actors(&mut self, delta: f32) -> Result<(), Error> {

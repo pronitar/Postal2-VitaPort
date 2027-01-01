@@ -2,23 +2,25 @@
 
 # POSTAL 2 Vita Port
 
-**0.1.3 Public Beta**
+**0.2.0 Public Beta**
 
 <p align="center">
   <img src="docs/media/vita-icon.png" alt="Иконка порта POSTAL 2" width="72"><br>
   <img src="docs/media/vita-startup.png" alt="Загрузочный экран порта POSTAL 2" width="680">
 </p>
 
-Неофициальный порт POSTAL 2 для PlayStation Vita от **@pronitar**. В основе порта — **P2Reimplemented 0.5.1**, открытая реализация движка игры на Rust. Управление, радар и игровой интерфейс адаптированы под Vita. Добавленные портом меню доступны на русском и английском. [Исходный проект](https://github.com/p2HookedDev/Postal-2-Reimplemented)
+Неофициальный порт POSTAL 2 для PlayStation Vita. Управление и интерфейс адаптированы под консоль. Публичная бета сосредоточена на основной кампании.
 
-Файлы игры доступны в Telegram-канале проекта. [Postal 2 – Vita Port](https://t.me/postal2vita)
+## Что изменилось с v0.1.3
+
+С версии 0.1.3 обновили свет и рельеф, восстановили дорожную разметку и недостающие декорации. Исправили поведение объектов после взрывов, отдельные игровые события и слышимость реплик в катсценах. Обновили список сохранений и расширили диапазон чувствительности стиков. В тяжёлых боях всё ещё возможны просадки кадров.
 
 ## Установка
 
 Понадобятся PS Vita с поддержкой homebrew, VitaShell, **обязательный плагин CapUnlocker**, собственная ПК-копия POSTAL 2. На `ux0:` понадобится около 7 ГБ свободного места для распакованных игровых данных и немного дополнительного места для сохранений и настроек. Рекомендуемая конфигурация — **v5100 из Steam или GOG с xPatch 3.1**.
 
 1. Установите CapUnlocker и перезагрузите PS Vita. [Инструкция по CapUnlocker](https://github.com/GrapheneCt/CapUnlocker)
-2. Скачайте `postal2-vita-0.1.3-public.vpk` из [релиза v0.1.3 на GitHub](https://github.com/pronitar/Postal2-VitaPort/releases/tag/v0.1.3) и установите через VitaShell.
+2. Скачайте `postal2-vita-0.2.0-public.vpk` из [релиза v0.2.0 на GitHub](https://github.com/pronitar/Postal2-VitaPort/releases/tag/v0.2.0) и установите через VitaShell.
 3. Скопируйте игровые данные в `ux0:data/POSTAL2Complete/`. Проверьте, что файл `ux0:data/POSTAL2Complete/System/Version.ini` находится по этому пути.
 4. Запустите порт с главного экрана Vita.
 

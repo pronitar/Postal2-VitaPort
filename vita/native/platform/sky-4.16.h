@@ -54,6 +54,7 @@ static int sky_pick415(const char *map,int day,int pl,int *yaw){
     if(sky_apocalypse415&&day<5)day++;
     return days[day<0?0:day>5?5:day];
 }
+extern Stream53c *ui500_open_sky0112(const char *root,const char *map,int day,int campaign,int apoc,int *yaw);
 static void sky_prepare415(void){
     if(sky_campaign415==campaign27&&sky_day415==(int)game.day&&!strcmp(sky_map415,map_name))return;
     sky_campaign415=campaign27;sky_day415=(int)game.day;
@@ -61,14 +62,17 @@ static void sky_prepare415(void){
     int yaw=0,id=sky_pick415(map_name,sky_day415,campaign27==3,&yaw);
     if(!sky_present57)id=-1;
     if(sky_rotation57)yaw=sky_rotation57;
+    sky_page415=-1;
+    if(!sky_present57)return;
+    Stream53c *f=ui500_open_sky0112(root500(),map_name,sky_day415,campaign27,sky_apocalypse415,&yaw);
     float angle=yaw*.00009587379924f;
     sky_cos415=cosf(angle);sky_sin415=sinf(angle);
-    sky_page415=-1;
-    if(id<0)return;
-    if(id==sky_cache415&&sky48){sky_page415=id;return;}
-    if(id>4)return;
+    if(!f && id<0)return;
+    if(!f && id==sky_cache415&&sky48){sky_page415=id;return;}
+    if(!f && id>4)return;
     const int position=id==4?5:(id==3&&sky_day415==4?4:id);
-    Stream53c *f=ui500_open(root500(),14,position);
+    const int authored=f!=NULL;
+    if(!f)f=ui500_open(root500(),14,position);
     if(!f)return;
     {
         // Never modify texture memory referenced by the previous scene.
@@ -79,7 +83,7 @@ static void sky_prepare415(void){
         }
         sky_cache415=-2;
         if(sky48&&ui500_read(vita2d_texture_get_datap(sky48),1,131072,f)==131072)
-            sky_page415=sky_cache415=id;
+            sky_page415=sky_cache415=authored?30:id;
     }
     ui500_close(f);
 }

@@ -9,6 +9,209 @@ const TEXTURE_BYTES: usize = TEXTURE_SIDE as usize * TEXTURE_SIDE as usize * 4;
 const MAX_TEXTURES: usize = 1024;
 const CELL_SIZE: f32 = 512.0;
 
+const PROJECTORS020: usize = 16;
+const PROJECTOR_TILES020: usize = 8;
+const PROJECTOR_EDGE020: usize = 256;
+
+struct RoadProjector020 {
+    position: Vector,
+    axes: [Vector; 3],
+    half: [f32; 2],
+    spread: f32,
+    depth: f32,
+    modulate: bool,
+    backfaces: bool,
+    bounds: [[f32; 3]; 2],
+    rgba: std::rc::Rc<[u8]>,
+}
+
+impl RoadProjector020 {
+    fn new(position: Vector, axes: [Vector; 3], half: [f32; 2], spread: f32,
+           depth: f32, modulate: bool, backfaces: bool, rgba: std::rc::Rc<[u8]>) -> Self {
+        let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+        for distance in [0., depth] {
+            for x in [-1., 1.] {
+                for y in [-1., 1.] {
+                    let p: [f32; 3] = (position + axes[0] * distance
+                        + axes[1] * (x * (half[0] + distance * spread))
+                        + axes[2] * (y * (half[1] + distance * spread))).into();
+                    for c in 0..3 {
+                        bounds[0][c] = bounds[0][c].min(p[c]);
+                        bounds[1][c] = bounds[1][c].max(p[c]);
+                    }
+                }
+            }
+        }
+        Self { position, axes, half, spread, depth, modulate, backfaces, bounds, rgba }
+    }
+
+    fn overlaps(&self, bounds: &[[f32; 3]; 2]) -> bool {
+        (0..3).all(|c| self.bounds[0][c] <= bounds[1][c] && self.bounds[1][c] >= bounds[0][c])
+    }
+
+    fn apply(&self, point: Vector, normal: Vector, color: &mut [f32; 3]) -> bool {
+        let facing = -normal.dot(self.axes[0]);
+        if !self.backfaces && facing <= 0. { return false }
+        let offset = point - self.position;
+        let distance = offset.dot(self.axes[0]);
+        if !(0. ..=self.depth).contains(&distance) { return false }
+        // UE actor X points along the projector; texture U follows actor Y
+        // and V grows down, opposite actor Z.
+        let u = 0.5 + offset.dot(self.axes[1]) / (2. * (self.half[0] + distance * self.spread));
+        let v = 0.5 - offset.dot(self.axes[2]) / (2. * (self.half[1] + distance * self.spread));
+        if !(0. ..1.).contains(&u) || !(0. ..1.).contains(&v) { return false }
+        let start = 4*((v * PROJECTOR_EDGE020 as f32) as usize * PROJECTOR_EDGE020
+            + (u * PROJECTOR_EDGE020 as f32) as usize);
+        let source = &self.rgba[start..start+4];
+        if source[3] == 0 { return false }
+        let alpha = f32::from(source[3]) / 255. *
+            if self.backfaces { 1. } else { facing.clamp(0., 1.) };
+        for c in 0..3 {
+            let paint = f32::from(source[c]);
+            let paint = if self.modulate { (color[c] * paint * (2./255.)).min(255.) } else { paint };
+            color[c] += (paint - color[c]) * alpha;
+        }
+        true
+    }
+}
+
+fn road_projectors020<'a>(objects: &mut Objects<'a, Loader>, loader: &'a Loader,
+                         map: PackageId, src: Source<'a>) -> Vec<RoadProjector020> {
+    let mut textures = HashMap::<_, (std::rc::Rc<[u8]>, [u32; 2])>::new();
+    let mut parse = |objects: &mut Objects<'a, Loader>, index| {
+        let obj = objects.read(src, index).ok()?;
+        if obj.get("bProjectTerrain", 0).is_some() && !obj.bool("bProjectTerrain") { return None }
+        if obj.bool("bDynamicAttach") || obj.bool("bGradient") ||
+            obj.byte("FrameBufferBlendingOp") != 2 || obj.byte("MaterialBlendingOp") > 1 {
+            return None;
+        }
+        if let Some((package, &p2_script::StoredValue::Name(name))) = obj.get("ProjectTag", 0)
+            && !package.name(name).eq_ignore_ascii_case("None") {
+            return None;
+        }
+        let (owner, reference) = obj.object("ProjTexture")?;
+        let (owner, export) = loader.loaded_export(loader.id_of(owner)?, reference)?;
+        let name = loader.package(owner).package.object_name(export as i32 + 1)?;
+        if road_priority020(name) != 2 && !name.eq_ignore_ascii_case("stripes_sw") { return None }
+
+        let position = obj.vector("Location");
+        if !position.iter().all(|f| f.is_finite()) { return None }
+        let [pitch, yaw, roll] = obj.rotator("Rotation");
+        let axes = p2_math::Rotator::new(pitch, yaw, roll).axes();
+        if axes[0].z >= -0.5 { return None }
+        let scale = if obj.get("DrawScale", 0).is_some() { obj.float("DrawScale") } else { 1. };
+        let depth = obj.int("MaxTraceDistance") as f32;
+        let fov = obj.int("FOV");
+        if !(0.01..=16.).contains(&scale) || !(1. ..=4096.).contains(&depth)
+            || !(0..=30).contains(&fov) { return None }
+        let (rgba, dimensions) = match textures.entry((owner, export)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let texture = texture500(loader, owner, export)?;
+                let logical = texture.mips.first()?;
+                if !texture.masked { return None }
+                let palette = texture.palette.and_then(|reference| {
+                    let (owner, index) = loader.loaded_export(owner, reference)?;
+                    loader.package(owner).with_export30(index, read_palette)
+                });
+                let (_, _, rgba) = tile512_edge(&texture, palette.as_deref(), true, false, PROJECTOR_EDGE020 as u32)?;
+                entry.insert((rgba.into(), [logical.width, logical.height]))
+            }
+        };
+        let half = dimensions.map(|n| n as f32 * scale * 0.5);
+        let spread = ((fov as f32).to_radians() * 0.5).tan();
+        Some(RoadProjector020::new(position.into(), axes, half, spread, depth,
+            obj.byte("MaterialBlendingOp") == 1, obj.bool("bProjectOnBackfaces"), rgba.clone()))
+    };
+    debug_assert_eq!(loader.id_of(src.package), Some(map));
+    src.package.exports.iter().enumerate().filter(|(_, export)| {
+        p2_script::class_name(src.package, export) == "Projector"
+    }).filter_map(|(index, _)| parse(objects, index)).take(PROJECTORS020).collect()
+}
+
+fn projector_tile020(projectors: &[RoadProjector020], terrain: &Terrain,
+                     ox: usize, oy: usize, side: usize) -> Vec<usize> {
+    if projectors.is_empty() { return Vec::new() }
+    let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for y in oy.saturating_sub(1)..=(oy+side+1).min(terrain.height-1) {
+        for x in ox.saturating_sub(1)..=(ox+side+1).min(terrain.width-1) {
+            let p = terrain.vertices[y * terrain.width + x];
+            for c in 0..3 {
+                bounds[0][c] = bounds[0][c].min(p[c]);
+                bounds[1][c] = bounds[1][c].max(p[c]);
+            }
+        }
+    }
+    projectors.iter().enumerate().filter_map(|(i, p)| p.overlaps(&bounds).then_some(i)).collect()
+}
+
+fn projector_point020(terrain: &Terrain, x: f32, y: f32) -> (Vector, Vector) {
+    let (u, v) = (x.fract(), y.fract());
+    let ix = x as usize;
+    let iy = y as usize;
+    let w = terrain.width;
+    let i = iy*w + ix;
+    let [a, b, c, d] = [i, i+1, i+w, i+w+1].map(|n| Vector::from(terrain.vertices[n]));
+    let bit = iy*w + ix;
+    let turned = terrain.edge_turn.get(bit / 32).is_some_and(|word| *word as u32 & (1u32 << (bit%32)) != 0);
+    let (point, normal) = if turned && u+v > 1. {
+        (d + (c-d)*(1.-u) + (b-d)*(1.-v), (c-d).cross(b-d))
+    } else if turned {
+        (a + (b-a)*u + (c-a)*v, (b-a).cross(c-a))
+    } else if u > v {
+        (a + (b-a)*(u-v) + (d-a)*v, (b-a).cross(d-a))
+    } else {
+        (a + (c-a)*(v-u) + (d-a)*u, (d-a).cross(c-a))
+    };
+    let length = normal.size();
+    let z_sign = if terrain.inverted { -1. } else { 1. };
+    (point, normal * (z_sign / length.max(1.0e-6)))
+}
+
+
+fn texture_budget020(faces: usize, textures: usize) -> (usize, usize) {
+    let room = (42usize * 1024 * 1024).saturating_sub(faces * 60);
+    let base = textures * 32768;
+    let ordinary = room.min(16 * 1024 * 1024).saturating_sub(base);
+    let spare = room.saturating_sub(base + ordinary).min(20 * 98304);
+    (ordinary, spare)
+}
+
+// Prefer the painted materials from the local STV-3 exports, then asphalt.
+fn road_priority020(name: &str) -> u8 {
+    match name.to_ascii_lowercase().as_str() {
+        "sw_asphalt_stripe" | "crosswalk_sw" => 2,
+        "asphalt-1-tile-256" | "asphalt-1-tile-256-b" | "asphalt-1-tile-256-c" |
+        "zo_base_asphalt" | "zo_asphalt1" | "zo_asphalt2" | "zo_asphalt3" |
+        "zo_asphalt4" | "zo_asphalt5" | "asphalt3-bland-stains-dk" |
+        "asphalt3-bland-dk" | "asphalt3-bland" | "asphalt3-stains" => 1,
+        _ => 0,
+    }
+}
+
+fn pack_rgb020(pixels: &[u8], out: &mut Vec<u8>) {
+    for p in pixels.chunks_exact(4) {
+        let r = u16::from(p[0]) >> 3;
+        let g = u16::from(p[1]) >> 2;
+        let b = u16::from(p[2]) >> 3;
+        out.extend_from_slice(&((r << 11) | (g << 5) | b).to_le_bytes());
+    }
+}
+
+fn terrain_source020(loader: &Loader, owner: PackageId, export: usize, cutout: bool) -> Option<Vec<u8>> {
+    let texture = texture500(loader, owner, export)?;
+    let mip = texture.mips.iter().find(|mip| !mip.data.is_empty())?;
+    if mip.width.max(mip.height) < 256 || mip.width.min(mip.height) < 32 {
+        return None;
+    }
+    let palette = texture.palette.and_then(|reference| {
+        let (owner, index) = loader.loaded_export(owner, reference)?;
+        loader.package(owner).with_export30(index, read_palette)
+    });
+    let (_, _, pixels) = tile512_edge(&texture, palette.as_deref(), cutout, false, 256)?;
+    Some(pixels)
+}
+
 #[derive(Clone, Copy)]
 struct Material {
     id: u32,
@@ -16,15 +219,20 @@ struct Material {
     height: f32,
 }
 
+include!("terrain-cache0112.rs");
 include!("packet-5.7.rs");
 include!("level-5.14.rs");
 include!("terrain-5.17.rs");
 include!("alpha-5.7.rs");
 include!("surface-5.7.rs");
+include!("flow016.rs");
 struct Atlas {
+    haze020: HashMap<usize, PannedAlpha020>,
+    flow016:HashMap<usize,Flow016>,
     light515:usize,
     pixel_bytes515:usize,
     lit65:std::collections::HashSet<usize>,
+    coverage018:std::collections::HashSet<usize>,
     surface57:HashMap<usize,(bool,bool)>,
     menu_mask52:bool,
     scene54:bool,
@@ -32,7 +240,8 @@ struct Atlas {
     pixels: Vec<Vec<u8>>,
     compact: bool,
     cache: HashMap<(PackageId, i32), Material>,
-    unique: HashMap<(PackageId, i32), Material>,
+    unique: HashMap<(PackageId, i32, bool), Material>,
+    alpha_decal018: std::collections::HashSet<usize>,
 }
 
 fn source(loader: &Loader, id: PackageId) -> Source<'_> {
@@ -47,6 +256,18 @@ impl Atlas {
     fn lookup<'a>(&mut self, objects:&mut Objects<'a,Loader>, loader: &'a Loader, id: PackageId, reference: i32) -> Material {
         if let Some(&cached) = self.cache.get(&(id, reference)) {
             return cached;
+        }
+        // Only packed world mesh textures use the new PVS texture record.
+        if self.scene54 && self.compact && self.haze020.len() < 8 && self.pixels.len() < MAX_TEXTURES
+            && let Some(haze) = panned_alpha020(loader, id, reference) {
+            let slot = self.pixels.len();
+            self.pixels.push(Vec::new());
+            self.haze020.insert(slot, haze);
+            self.surface57.insert(slot, (true, false));
+            self.lit65.insert(slot);
+            let material = Material { id: slot as u32, width: 128., height: 128. };
+            self.cache.insert((id, reference), material);
+            return material;
         }
         let material = self.decode(objects,loader, id, reference).or_else(||self.special57(loader,id,reference)).unwrap_or(Material {
             id: 0,
@@ -63,6 +284,7 @@ impl Atlas {
         mut id: PackageId,
         mut reference: i32,
     ) -> Option<Material> {
+        let origin = (id, reference);
         let mut state = RenderState::default();
         for _ in 0..12 {
             let src = source(loader, id);
@@ -76,6 +298,17 @@ impl Atlas {
                 // In UE2 Opacity may point to a different export than Diffuse.
                 // Keep both references in their original package namespace.
                 if let Some(m)=self.special57(loader,id,reference){return Some(m)}
+            }
+            if self.scene54 && state.combiner.is_some() && matches!(base, BaseTexture::Texture(_)) {
+                let use_alpha = matches!(state.blending, Some(Blending::Masked | Blending::Alpha))
+                    || state.alpha_ref.is_some() || state.color_blend;
+                if let Some(material) = self.install_surface57(loader, origin.0, origin.1, Some(use_alpha)) {
+                    if state.unlit || state.glow.is_some() || state.env_map.is_some()
+                        || state.blending == Some(Blending::Alpha) {
+                        self.lit65.insert(material.id as usize);
+                    }
+                    return Some(material);
+                }
             }
             match base {
                 BaseTexture::Import(r) => {
@@ -92,8 +325,17 @@ impl Atlas {
                     // Exports are strictly positive. Keep the two uses separate.
                     let alpha68=self.scene54 && (matches!(state.blending,Some(Blending::Masked|Blending::Alpha))||state.alpha_ref.is_some());
                     let usage68=if alpha68{-r}else{r};
-                    if let Some(&m) = self.unique.get(&(id, usage68)) {
+                    // An explicit FinalBlend is different from automatic
+                    // foliage coverage, shader opacity and reflective glass.
+                    let decal018 = alpha68 && state.alpha_ref.is_none() && state.opacity.is_none()
+                        && state.env_map.is_none() && state.glow.is_none() && state.blending==Some(Blending::Alpha)
+                        && state.final_blend.is_some_and(|blend| blend.blending==FrameBufferBlending::AlphaBlend);
+                    let usage018 = (id, usage68, decal018);
+                    if let Some(&m) = self.unique.get(&usage018) {
                         if self_lit65{self.lit65.insert(m.id as usize);}
+                        if state.unlit || state.glow.is_some() || state.env_map.is_some() {
+                            self.coverage018.remove(&(m.id as usize));
+                        }
                         return Some(m);
                     }
                     let texture =
@@ -131,7 +373,15 @@ impl Atlas {
                         height: h as f32,
                     };
                     if self_lit65{self.lit65.insert(slot as usize);}
-                    self.unique.insert((id, usage68), out);
+                    if cutout && state.blending==Some(Blending::Alpha) && !state.unlit
+                        && state.glow.is_none() && state.env_map.is_none() && state.opacity.is_none()
+                    {
+                        self.coverage018.insert(slot as usize);
+                    }
+                    self.unique.insert(usage018, out);
+                    if decal018 {
+                        self.alpha_decal018.insert(slot as usize);
+                    }
                     self.textures.insert(
                         slot as usize,
                         (
@@ -198,7 +448,7 @@ pub fn stream_scene500(
     vita: bool,
     out: &mut dyn Write,
 ) -> Result500<SceneStats> {
-    build500(root,pl,map,vita,out,false,None,None)
+    build500(root,pl,map,vita,out,false,None,None,None)
 }
 /// Movie levels can be complete with zero static mesh actors. Keep them separate
 /// from playable scenes and never mask a missing actor or texture as a movie.
@@ -209,16 +459,99 @@ pub fn stream_level500(
     vita: bool,
     out: &mut dyn Write,
 ) -> Result500<SceneStats> {
-    build500(root,pl,map,vita,out,true,None,None)
+    build500(root,pl,map,vita,out,true,None,None,None)
 }
 include!("lighting-5.7.rs");
 include!("baked-5.17.rs");
+include!("light-bsp-017.rs");
+include!("mesh018-light.rs");
+fn level_model_export017(pkg: &p2_package::Package, model_ref: i32) -> Option<&p2_package::Export> {
+    let index = usize::try_from(model_ref).ok()?.checked_sub(1)?;
+    let export = pkg.exports.get(index)?;
+    (p2_script::class_name(pkg, export) == "Model").then_some(export)
+}
+
+fn world_model017(pkg: &p2_package::Package, data: &[u8]) -> Option<Model> {
+    // Level names the world BSP. A brush Model can have more nodes than it.
+    let world = pkg.exports.iter()
+        .find(|e| p2_script::class_name(pkg, e) == "Level")
+        .and_then(|e| read_level(pkg, data, e).ok())
+        .and_then(|level| level_model_export017(pkg, level.model))
+        .and_then(|export| read_model(pkg, data, export).ok());
+    world.or_else(|| {
+        pkg.exports.iter()
+            .filter(|e| p2_script::class_name(pkg, e) == "Model")
+            .filter_map(|e| read_model(pkg, data, e).ok())
+            .max_by_key(|model| model.nodes.len())
+    })
+}
+
+
+// The order of operations matches the original software bake, including its
+// rounding before texture-coordinate wrapping and RGB quantization.
+#[inline]
+fn repeat128_020(value:f32) -> usize {
+    // At or above 2^23 every finite f32 is integral. Rust's prior saturating
+    // conversion after rem_euclid also selected texel zero for infinities/NaN.
+    if !(value.abs() < 8388608.0) { return 0; }
+    let fract = value - (value as i32) as f32;
+    let u = if fract < 0.0 {fract + 1.0} else {fract};
+    (u * 128.) as usize & 127
+}
+
+fn terrain_texels020(
+    columns: &mut Vec<f32>, width: usize, height: usize,
+    ox: usize, oy: usize, side: usize, scale: usize,
+    mut shade: impl FnMut(f32, f32, TerrainTexel020),
+) {
+    let coord = |p: usize, o: usize, limit: usize| {
+        (o as f32 + ((p as f32 + 0.5) / scale as f32 - 1.) * side as f32 / 126.)
+            .clamp(0., limit as f32 - 1.0001)
+    };
+    let edge = 128 * scale;
+    columns.clear();
+    if columns.try_reserve_exact(edge).is_ok() {
+        columns.extend((0..edge).map(|px| coord(px, ox, width)));
+    }
+    for py in 0..edge {
+        let y = coord(py, oy, height);
+        let row = y as usize * width;
+        let v = y.fract();
+        for px in 0..edge {
+            let x = columns.get(px).copied().unwrap_or_else(|| coord(px, ox, width));
+            let idx = row + x as usize;
+            let u = x.fract();
+            let texel = TerrainTexel020 { indices: [idx, idx + 1, idx + width, idx + width + 1],
+                u, v, left: 1. - u, top: 1. - v };
+            shade(x, y, texel);
+        }
+    }
+}
+
+struct TerrainTexel020 {
+    indices: [usize; 4],
+    u: f32,
+    v: f32,
+    left: f32,
+    top: f32,
+}
+
+impl TerrainTexel020 {
+    #[inline]
+    fn sample(&self, value: impl Fn(usize) -> f32) -> f32 {
+        let [a, b, c, d] = self.indices;
+        (value(a) * self.left + value(b) * self.u) * self.top
+            + (value(c) * self.left + value(d) * self.u) * self.v
+    }
+}
+
 fn build500(
     root: &Path,
     pl: bool,
     map: &str,
     vita: bool,
     out: &mut dyn Write, allow_movies:bool, front:Option<i32>, mesh_out:Option<&mut Faces56>,
+    mut terrain_out0112:Option<TerrainWrite0112>,
 ) -> Result500<SceneStats> {
     let mut paths = Vec::new();
     for prefix in if pl {
@@ -296,18 +629,15 @@ fn build500(
     let spawn: [f32; 3] = read_actor_location(&mut objects, src, spawn_index)
         .map(|p| p.into())
         .unwrap_or([0.; 3]);
-    let model = pkg
-        .exports
-        .iter()
-        .filter(|e| p2_script::class_name(pkg, e) == "Model")
-        .filter_map(|e| read_model(pkg, src.data, e).ok())
-        .max_by_key(|m| m.nodes.len())
-        .ok_or("missing model")?;
+    let model = world_model017(pkg, src.data).ok_or("missing model")?;
     if front.is_none(){map_lighting57(&loader,map,level,&model);}
     let mut atlas = Atlas {
+        haze020: HashMap::new(),
         light515:0,pixel_bytes515:0,
         lit65:Default::default(),
+        coverage018:Default::default(),
         surface57:HashMap::new(),
+        flow016:HashMap::new(),
         menu_mask52:front==Some(2),
         scene54:front.is_none(),
         textures: HashMap::new(),
@@ -315,6 +645,7 @@ fn build500(
         compact:false,
         cache: HashMap::new(),
         unique: HashMap::new(),
+        alpha_decal018: Default::default(),
     };
     let mut triangles=Faces56::default();
     let mut lighting75=std::collections::HashMap::<(u32,[i32;3]),(f32,u32)>::new();
@@ -322,6 +653,7 @@ fn build500(
     let mut unsupported_layers = 0;
     let mut hidden59=0usize;
     let mut baked517=0usize;
+    let mut lightmaps017=LightMaps017::default();
     for poly in model.polygons() {
         // PF_AntiPortal is also present on real occluding BSP (roof,
         // outside walls). The serialized render section and its lightmap
@@ -347,7 +679,8 @@ fn build500(
         // is not a set of independent surfaces. Accumulate *before* grouping.
         let first75=triangles.len();
         let mut sum75=[0f32;3];let mut area75=0f32;
-        let baked75=front.is_none()||front==Some(1);
+        let baked75=front==Some(1);
+        let chart017=front.is_none().then(||LightChart017::new(&model,&poly)).flatten();
         for indices in fan_triangles(poly.positions.len()) {
             let mut linear75=None;
             if baked75 && let Some(tint)=bake517(&model,&poly,indices,&mut linear75){
@@ -368,10 +701,13 @@ fn build500(
                     for k in 0..3{sum75[k]+=w*((tint>>(16+3*k))&7) as f32;}
                 }
             }
+            let xyz=indices.map(|i| poly.positions[i]);
+            let light017=chart017.as_ref().map_or(0,|chart| lightmaps017.encode(chart,xyz));
+            if light017!=0 { baked517+=1; }
             push_face53d(&mut triangles,Triangle {
-                xyz: indices.map(|i| poly.positions[i]),
+                xyz,
                 uv: indices.map(|i| [poly.uvs[i][0] / mat.width, poly.uvs[i][1] / mat.height]),
-                material: mat.id,
+                material: mat.id | light017,
             })?;
         }
         if area75>0.{
@@ -392,6 +728,7 @@ fn build500(
         }
     }
     let mut mask517=Terrain517::new(&model,&terrain_zones517);
+    let mut lighting018 = front.is_none().then(|| MeshLighting018::new(&mut objects, src, &model));
     drop(model);
     let mut landscapes500=Vec::new();
     for (i,e) in pkg.exports.iter().enumerate(){
@@ -407,7 +744,13 @@ fn build500(
     // Keep detail as a bounded optional RGB565 plane. A full-size scene can
     // always use its regular 128/64 tile, with the original UVs and vertex count.
     let mut ground85=HashMap::<usize,Vec<u8>>::new();
+    let projectors020 = if vita && front.is_none() && !landscapes500.is_empty() {
+        road_projectors020(&mut objects, &loader, map, src)
+    } else { Vec::new() };
+    let (mut painted020, mut painted_hi020) = (0, 0);
     const EXTRA85:usize=20;
+    // At most 256 floats, reused between all bakes of this scene.
+    let mut terrain_columns020 = Vec::new();
     for mut terrain in landscapes500 {
         let (owner, idx) = loader
             .loaded_export(map, terrain.heightmap)
@@ -482,11 +825,32 @@ fn build500(
             }
             continue;
         }
+        let terrain_layers0112 = terrain_out0112.as_mut().and_then(|out| {
+            // Reserve room for the original recipe first. Promote only one
+            // common source, preferring road layers that have nonzero coverage.
+            let high = if out.can_detail020(layers.len()) {
+                let mut candidates: Vec<_> = layers.iter().enumerate().filter_map(|(n, (mat, _, alpha))| {
+                    let &(owner, export, false) = atlas.textures.get(mat)? else { return None };
+                    let name = loader.package(owner).package.object_name(export as i32 + 1)?;
+                    let road = road_priority020(name);
+                    if n != 0 && (road == 0 || !alpha.iter().any(|&value| value != 0)) { return None }
+                    Some((road, n, owner, export))
+                }).collect();
+                candidates.sort_by_key(|&(road, _, _, _)| std::cmp::Reverse(road));
+                candidates.into_iter().find_map(|(_, n, owner, export)| {
+                    let source = terrain_source020(&loader, owner, export, false)?;
+                    let mut packed = Vec::with_capacity(TERRAIN_LAYER_HD020);
+                    pack_rgb020(&source, &mut packed);
+                    Some((n, packed))
+                })
+            } else { None };
+            out.layers(&atlas.pixels, &layers, high.as_ref().map(|(n, data)| (*n, data.as_slice())))
+        });
         let mut tiles = HashMap::new();
         let w = terrain.width;
         let visible85=display_indices500(&terrain,reduce500);
         let mut closest85=std::collections::HashSet::new();
-        if front.is_none() && vita && !reduce500 && ground85.len()<EXTRA85 {
+        if terrain_layers0112.is_none() && front.is_none() && vita && !reduce500 && ground85.len()<EXTRA85 {
             // Rank distinct patches, not faces. Prefer walkable ground at eye
             // level, not the top of a steep cliff immediately behind spawn.
             let mut candidates=HashMap::<(usize,usize,usize),f32>::new();
@@ -516,42 +880,49 @@ fn build500(
             let (ox, oy) = (gx / side * side, gy / side * side);
             let slot = *tiles.entry((ox, oy, side)).or_insert_with(|| {
                 let id = atlas.pixels.len() as u32;
-                let bake85=|scale:usize| {
+                let project020 = projector_tile020(&projectors020, &terrain, ox, oy, side);
+                // All samples for both resolutions are inside this inclusive halo.
+                // Keep the original order and indices, including the opaque base.
+                let min_x020 = ox.saturating_sub(1);
+                let max_x020 = (ox + side + 1).min(w - 1);
+                let min_y020 = oy.saturating_sub(1);
+                let max_y020 = (oy + side + 1).min(terrain.height - 1);
+                let used020: Vec<_> = layers.iter().enumerate().filter(|(index,(_,_,alpha))| {
+                    *index == 0 || (min_y020..=max_y020).any(|line| {
+                        alpha[line*w+min_x020..=line*w+max_x020].iter().any(|&a| a!=0)
+                    })
+                }).collect();
+                let mut bake85=|scale:usize| {
+                let mut painted = false;
                 let mut tile=Vec::with_capacity(if scale==2 {131072}else{TEXTURE_BYTES});
-                for py in 0..128*scale {
-                    for px in 0..128*scale {
-                        let coord = |p: usize, o: usize, limit: usize| {
-                            (o as f32 + ((p as f32 + 0.5) / scale as f32 - 1.) * side as f32 / 126.)
-                                .clamp(0., limit as f32 - 1.0001)
-                        };
-                        let x = coord(px, ox, w);
-                        let y = coord(py, oy, terrain.height);
-                        let idx = y as usize * w + x as usize;
-                        let (u, v) = (x.fract(), y.fract());
-                        let mix = |f: &dyn Fn(usize) -> f32| {
-                            (f(idx) * (1. - u) + f(idx + 1) * u) * (1. - v)
-                                + (f(idx + w) * (1. - u) + f(idx + w + 1) * u) * v
-                        };
+                terrain_texels020(&mut terrain_columns020, w, terrain.height, ox, oy, side, scale,
+                    |x, y, texel| {
                         let mut rgb = [0f32; 3];
-                        for (n, (mat, uv, a)) in layers.iter().enumerate() {
+                        for &(n, (mat, uv, a)) in &used020 {
                             let alpha = if n == 0 {
                                 1.
                             } else {
-                                mix(&|k| a[k] as f32) / 255.
+                                texel.sample(|k| a[k] as f32) / 255.
                             };
                             if alpha <= 0. {
                                 continue;
                             }
                             let t = |c: usize| {
-                                (mix(&|k| uv[k][c]).rem_euclid(1.) * 128.) as usize % 128
+                                repeat128_020(texel.sample(|k| uv[k][c]))
                             };
                             let start = 4 * (t(1) * 128 + t(0));
                             for c in 0..3 {
                                 rgb[c] += (atlas.pixels[*mat][start + c] as f32 - rgb[c]) * alpha;
                             }
                         }
+                        if !project020.is_empty() {
+                            let (point, normal) = projector_point020(&terrain, x, y);
+                            for &index in &project020 {
+                                painted |= projectors020[index].apply(point, normal, &mut rgb);
+                            }
+                        }
                         let rgb:[u8;3]=std::array::from_fn(|c| {
-                            let light = mix(&|k| terrain.vertex_colors[k][c] as f32);
+                            let light = texel.sample(|k| terrain.vertex_colors[k][c] as f32);
                             (rgb[c] * (light / 127.5).clamp(0.35, 1.35)) as u8
                         });
                         if scale==2 {
@@ -561,14 +932,26 @@ fn build500(
                             tile.extend_from_slice(&rgb);
                             tile.push(255);
                         }
+                    });
+                (tile, painted)
+                };
+                let (mut tile, painted) = bake85(1);
+                if painted {
+                    // This tile already includes its projectors. A streamed recipe
+                    // without them would otherwise erase the markings near the player.
+                    painted020 += 1;
+                    if painted_hi020 < PROJECTOR_TILES020 && ground85.len() < EXTRA85 {
+                        ground85.insert(id as usize, bake85(2).0);
+                        painted_hi020 += 1;
+                    }
+                } else {
+                    if let (Some(out),Some(layers_at))=(&mut terrain_out0112,terrain_layers0112){
+                        out.tile(id as usize,layers_at,&layers,&terrain.vertex_colors,(w,terrain.height),(ox,oy,side));
+                    }
+                    if closest85.contains(&(ox,oy,side)) && ground85.len() < EXTRA85 {
+                        ground85.insert(id as usize,bake85(2).0);
                     }
                 }
-                tile
-                };
-                if closest85.contains(&(ox,oy,side)) {
-                    ground85.insert(id as usize,bake85(2));
-                }
-                let mut tile=bake85(1);
                 if front.is_none(){pack_tile53d(&mut tile);}
                 atlas.pixels.push(tile);
                 id
@@ -582,6 +965,9 @@ fn build500(
             })?;
         }
     }
+    report_line!("PROJECTOR020 map={level} projectors={} painted_tiles={painted020} hi_candidates={painted_hi020}",
+        projectors020.len());
+    drop(projectors020);
     report_line!("ZONES517 level={level} nodes={} clipped={} hidden={}",mask517.nodes.len(),mask517.cut,mask517.removed);
     drop(mask517);
     if front.is_none(){
@@ -613,6 +999,8 @@ fn build500(
     let mut sizes518=0usize;
     let (mut hits518,mut input518,mut total518)=(0usize,0usize,0usize);
     let mut attempted = 0;
+    let mut matched0111=0usize;
+    let (mut mesh_actors018, mut mesh_faces018) = (0usize, 0usize);
     for (i, e) in pkg.exports.iter().enumerate() {
         if !matches!(p2_script::class_name(pkg, e),"StaticMeshActor"|"UrineBucket") {
             continue;
@@ -633,7 +1021,7 @@ fn build500(
             sizes518-=mesh.bytes518();
             mesh
         }else{
-            let (mesh,used,total)=loader.package(owner).display_window518(index,read_display518)?;
+            let (mesh,used,total)=loader.package(owner).display_window518(index, |p, bytes, e| read_display518(p, bytes, e, front.is_none()))?;
             input518+=used;
             total518+=total;
             mesh
@@ -657,18 +1045,21 @@ fn build500(
         // StaticMeshInstance contains baked lighting for this particular
         // placement. The USX is shared between placements, the colors are not.
         let mut light65=0u32;let mut corners75=None;
+        let mut recovered018 = None;
         if (front.is_none()||front==Some(1)) && actor.instance>0 && !obj.bool("bUnlit")
             && let Some(data)=loader.package(map).with_export30((actor.instance-1)as usize,p2_assets::read_static_mesh_instance)
-            && !data.colors.is_empty() && data.colors.len()==positions.len()
-            && data.lights.iter().any(|q|q.applied) {
+            && !data.colors.is_empty() && data.colors.len()==positions.len() {
             let mut sum=[0u64;3];
             for v in &data.colors{for k in 0..3{sum[k]+=v[k] as u64;}}
-            if sum.iter().any(|&v|v>0){
+            if sum.iter().any(|&v|v>0) && data.lights.iter().any(|q|q.applied) {
                 let rgb=sum.map(|c|((c as f32/(127.5*data.colors.len()as f32)).clamp(0.,1.).sqrt()*7.).round().max(1.)as u32);
                 light65=(0x8000 | rgb[0] | (rgb[1]<<3) | (rgb[2]<<6))<<16;
                 if front==Some(1){corners75=Some(data.colors);}
                 #[cfg(not(target_os="vita"))]
                 if actor.mesh_package.object_name(actor.static_mesh)==Some("zo_struct_beamandpipe"){println!("LIGHT65 {} {:?}",i,rgb);}
+            } else if sum == [0; 3] && let Some(lighting) = &mut lighting018 {
+                recovered018 = lighting.colors(&mut objects, src, i, &actor, &mesh, &positions, &data, obj.byte("AmbientGlow"));
+                mesh_actors018 += usize::from(recovered018.is_some());
             }
         }
         for (slot, section) in mesh.sections.iter().enumerate() {
@@ -707,6 +1098,13 @@ fn build500(
                 mat = atlas.lookup(&mut objects,&loader, owner, materials.get(slot).copied().unwrap_or(0));
             }
             if mat.id==u32::MAX{hidden59+=1;continue}
+            let material = mat.id as usize;
+            let emissive = atlas.lit65.contains(&material);
+            let recovered = recovered018.as_deref().filter(|_| {
+                (!emissive || atlas.coverage018.contains(&material)) && !atlas.surface57.get(&material).is_some_and(|&(_, env)| env)
+            });
+            let mut last_face0111 = None;
+            let saved = if emissive || atlas.surface57.contains_key(&material) { 0 } else { light65 };
             for face in 0..section.num_primitives as usize {
                 let start =
                     section.first_index as usize + if section.is_strip { face } else { 3 * face };
@@ -726,6 +1124,21 @@ fn build500(
                         v.0+=y.clamp(0.,1.).sqrt();v.1+=1;
                     }
                 }
+                let mut tint = recovered.map_or(saved, |colors| mesh_face_tint018(colors, indices));
+                if let Some(colors) = recovered {
+                    let mut joined = false;
+                    if let Some((old, prev)) = last_face0111.take()
+                        && triangles.len() == old + 1
+                        && let Some(common) = mesh_quad0111(&positions, colors, prev, indices) {
+                        let earlier = triangles.at(old);
+                        earlier.material = mat.id | common;
+                        tint = common;
+                        matched0111+=1;
+                        joined = true;
+                    }
+                    if !joined { last_face0111 = Some((triangles.len(), indices)); }
+                }
+                mesh_faces018 += usize::from(recovered.is_some());
                 push_face53d(&mut triangles,Triangle {
                     xyz: indices.map(|j| positions[j]),
                     uv: indices.map(|j| {
@@ -733,7 +1146,7 @@ fn build500(
                             .copied()
                             .unwrap_or([0.; 2])
                     }),
-                    material: mat.id | if atlas.lit65.contains(&(mat.id as usize))||atlas.surface57.contains_key(&(mat.id as usize)) {0}else{light65},
+                    material: mat.id | tint,
                 })?;
             }
         }
@@ -755,6 +1168,7 @@ fn build500(
         }
     }
     drop(models518);
+    drop(lighting018);
     report_line!("MESH518 map={level} reused={hits518} read_bytes={input518} export_bytes={total518}");
     if let Some(theme)=front {
         if initial!=collision_count || drawn==0 || drawn!=attempted || triangles.len()>200000 || triangles.iter().any(|t|!valid(t)){return Err("invalid front mesh".into())}
@@ -812,6 +1226,21 @@ fn build500(
     }
     let mut ids: Vec<usize> = (0..scores.len()).filter(|i| used[*i]).collect();
     ids.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+    let mut roads020 = std::collections::HashSet::new();
+    if vita && front.is_none() {
+        let mut roads: Vec<_> = ids.iter().enumerate().filter_map(|(rank, old)| {
+            let &(owner, export, _) = atlas.textures.get(old)?;
+            let name = loader.package(owner).package.object_name(export as i32 + 1)?;
+            let priority = road_priority020(name);
+            (priority > 0).then_some((std::cmp::Reverse(priority), rank, *old))
+        }).collect();
+        roads.sort_unstable();
+        let (ordinary, spare) = texture_budget020(triangles.len(), ids.len());
+        let available = (ordinary + spare) / 98304;
+        roads020.extend(roads.into_iter().take(8.min(available)).map(|(_, _, old)| old));
+        // Stable partition preserves existing area/proximity order otherwise.
+        ids.sort_by_key(|old| !roads020.contains(old));
+    }
     let texture_count = ids.len();
     let mut remap = vec![0u32; scores.len()];
     for (n, &old) in ids.iter().enumerate() {
@@ -836,10 +1265,34 @@ fn build500(
     }
     report_line!("PAGES600 map={level} external={} total={}",triangles.pages.iter().filter(|p|matches!(p,Page600::External{..})).count(),triangles.pages.len());
     let sort77=std::time::Instant::now();
-    triangles.sort56(collision_count)?;
+    triangles.sort56(collision_count,&lightmaps017)?;
     report_line!("SORT77 map={level} n={nfaces} us={}",sort77.elapsed().as_micros());
-    limit_groups517(&mut triangles,collision_count);
-    let groups=triangles.groups56();
+    let mut mesh_fallback018 = false;
+    if mesh_faces018 != 0 && triangles.groups56(&lightmaps017) > 15700 {
+        // Keep the 0.1.7 BSP charts when the new mesh tints alone exceed the batch budget.
+        for face in triangles.iter_mut().skip(collision_count) {
+            if face.material & 0xfe00_0000 == 0xa000_0000 {
+                face.material &= 0xffff;
+            }
+        }
+        mesh_fallback018 = true;
+        triangles.sort56(collision_count, &lightmaps017)?;
+    }
+    report_line!("MESH018 map={level} actors={mesh_actors018} faces={mesh_faces018} batch_fallback={mesh_fallback018} shared_quads={matched0111}");
+    if triangles.groups56(&lightmaps017)>15700 {
+        // Keep the existing renderer batch ceiling. Scenes that reach it use
+        // the economical tint path and regroup before progressively reducing precision.
+        for t in triangles.iter_mut() {
+            if let Some(face)=lightmaps017.face(t.material) {
+                t.material=(t.material&0xffff)|((0xa000|face.tint)<<16);
+            }
+        }
+        lightmaps017=LightMaps017::default();
+        triangles.sort56(collision_count,&lightmaps017)?;
+        limit_groups517(&mut triangles,&lightmaps017);
+    }
+    let groups=triangles.groups56(&lightmaps017);
+    let light_uv017=lightmaps017.pack(&mut triangles);
     report_line!("PAGES56 map={level} pages={} groups={groups} index_bytes={}",triangles.pages.len(),4*nfaces);
     if vita && (nfaces > 600000 || texture_count > MAX_TEXTURES || groups > 16384) {
         return Err(format!(
@@ -869,7 +1322,7 @@ fn build500(
     };
     let low=ids.iter().enumerate().filter(|(rank,old)|use64(*rank,**old)).count();
     report_line!("UTX515 map={level} compact={} unique_pixel_bytes={} low={low} total={texture_count}",atlas.light515,atlas.pixel_bytes515);
-    output.write_all(if low == 0 { b"PVS6" } else { b"PVS7" })?;
+    output.write_all(if front.is_none() { b"PVS8" } else if low == 0 { b"PVS6" } else { b"PVS7" })?;
     output.write_all(&(nfaces as u32).to_le_bytes())?;
     for x in spawn {
         output.write_all(&x.to_le_bytes())?;
@@ -890,23 +1343,52 @@ fn build500(
         output.write_all(&t.material.to_le_bytes())?;
     }
     }
-    let mut free = if vita {
-        (42usize * 1024 * 1024).saturating_sub(nfaces * 60).min(16*1024*1024).saturating_sub(texture_count*32768)
+    let (mut free, spare) = if vita {
+        texture_budget020(nfaces, texture_count)
     } else {
-        usize::MAX
+        (usize::MAX, 0)
     };
-    // Exclude the old 256px upgrade allowance from this new budget.
-    // The pair of budgets can never raise a game scene above 42 MiB.
-    let mut spare85=if vita && front.is_none(){
-        (42usize*1024*1024).saturating_sub(nfaces*60+texture_count*32768+free)
-            .min(EXTRA85*98304)
+    let mut spare85 = if front.is_none() { spare } else { 0 };
+    // Animated sources are optional. Never spend the existing high-resolution
+    // budget or reduce detail on unrelated textures. Keep the composite as fallback.
+    let mut slack016=if vita {
+        (46usize*1024*1024).saturating_sub(nfaces*60+texture_count*32768+free+spare85)
     }else{0};
+    let mut extra016=0;
     let mut promoted85=0;
+    let mut road_high020 = 0;
     let mut high = 0;
     let mut masks = 0;
     let mut rgb = Vec::with_capacity(131072);
+    let terrain_ids0112=terrain_out0112.as_ref().map(|_|ids.clone());
+    let mut haze_sources020 = HashMap::new();
+    let mut haze_saved020 = 0;
     for (rank, old) in ids.into_iter().enumerate() {
         rgb.clear();
+        if let Some(haze) = atlas.haze020.remove(&old) {
+            if !use64(rank, old) {
+                if let Some(&shared) = haze_sources020.get(&haze.image) {
+                    output.write_all(&((67u32 << 16) | 128).to_le_bytes())?;
+                    output.write_all(&u32::to_le_bytes(shared))?;
+                    haze_saved020 += 32768;
+                    extra016 += 16;
+                } else {
+                    output.write_all(&((66u32 << 16) | 128).to_le_bytes())?;
+                    output.write_all(&haze.alpha)?;
+                    haze_sources020.insert(haze.image, rank as u32);
+                    haze_saved020 += 16384;
+                    extra016 += 12;
+                }
+                output.write_all(&haze.color)?;
+                for value in haze.speed { output.write_all(&value.to_le_bytes())?; }
+                continue;
+            }
+            let [r, g, b, a] = haze.color;
+            atlas.pixels[old] = haze.alpha.into_iter().flat_map(|alpha| {
+                [r, g, b, ((u16::from(alpha) * u16::from(a) + 127) / 255) as u8]
+            }).collect();
+            pack_cutout54(&mut atlas.pixels[old]);
+        }
         let mut flags54=0u32;
         if let Some(&(alpha,env))=atlas.surface57.get(&old){
             flags54=(alpha as u32)|((env as u32)<<3);
@@ -916,8 +1398,30 @@ fn build500(
             if masked {
                 let name=loader.package(o).package.object_name(j as i32+1).unwrap_or_default();
                 flags54=kind54(name);
+                if flags54==1 && atlas.alpha_decal018.contains(&old) {
+                    // Same format, size, alpha coverage and bytes as kind 1.
+                    flags54 |= 32;
+                    report_line!("DECAL018 {}.{} slot={rank} alpha=true",loader.package(o).name,name);
+                }
             }
-            if !lite515 && free >= 98304 {
+            if roads020.contains(&old) && !use64(rank, old) && free + spare85 >= 98304 &&
+                let Some(pixels) = terrain_source020(&loader, o, j, masked) {
+                if masked {
+                    let pixels = pixels.as_chunks::<4>().0;
+                    write4444_54(pixels, 256, &mut rgb);
+                } else {
+                    pack_rgb020(&pixels, &mut rgb);
+                }
+                let spent_spare = spare85.min(98304);
+                spare85 -= spent_spare;
+                free -= 98304 - spent_spare;
+                high += 1;
+                road_high020 += 1;
+                report_line!("ROAD020 map={level} slot={rank} {}.{} pixels=256 masked={masked}",
+                    loader.package(o).name,
+                    loader.package(o).package.object_name(j as i32 + 1).unwrap_or_default());
+            }
+            if rgb.is_empty() && !lite515 && !use64(rank, old) && free >= 98304 {
                 let tex = texture500(&loader,o,j).ok_or("texture export read failed")?;
                 let pal = tex.palette.and_then(|p| {
                     let (pid, index) = loader.loaded_export(o, p)?;
@@ -968,6 +1472,18 @@ fn build500(
         if use64(rank,old) {rgb.extend_from_slice(&packed[32768..]);}
         else if rgb.is_empty(){rgb.extend_from_slice(&packed[..32768]);}
         drop(packed);
+        let flow=if flags54==0 && rgb.len()==32768 && slack016>=65536 {
+            atlas.flow016.remove(&old)
+        }else{None};
+        if flow.is_some(){flags54=16;}
+        if vita && front.is_none() && flags54==0 && rgb.len()>=32768 &&
+            let Some(&(o,j,false))=atlas.textures.get(&old) {
+            let name=loader.package(o).package.object_name(j as i32+1).unwrap_or_default();
+            if masonry0112(&mut rgb,name) {
+                flags54=64;
+                report_line!("BRICK0112 map={level} slot={rank} {}.{} bytes={}",loader.package(o).name,name,rgb.len());
+            }
+        }
         output.write_all(
             &((flags54<<16)|match rgb.len() {
                 8192 => 64u32,
@@ -978,8 +1494,19 @@ fn build500(
             .to_le_bytes(),
         )?;
         output.write_all(&rgb)?;
+        if let Some(f)=flow{
+            for tile in &f.tiles{output.write_all(tile)?;}
+            for value in f.uv.iter().flatten(){output.write_all(&value.to_le_bytes())?;}
+            slack016-=65536;extra016+=65536+64;
+        }
+    }
+    let light_bytes017=if front.is_none() { lightmaps017.write(&light_uv017,&mut output)? } else { 0 };
+    if front.is_none() {
+        report_line!("LIGHT017 map={level} charts_faces={} atlases={} bytes={light_bytes017}",light_uv017.len(),lightmaps017.pages.len());
     }
     output.flush()?;
+    if let (Some(out),Some(ids))=(terrain_out0112,terrain_ids0112){let _=out.finish(&ids);}
+    report_line!("ROAD020 map={level} candidates={} promoted={road_high020}", roads020.len());
     report_line!("DETAIL85 map={level} ground256={promoted85} added_bytes={}",promoted85*98304);
     report_line!("ALPHA54 map={level} cutouts={masks} total={texture_count}");
     Ok(SceneStats {
@@ -991,7 +1518,7 @@ fn build500(
         groups,
         high,
         low,
-        bytes: 28 + nfaces * 64 + texture_count * 32772 + high * 98304 - low * 24576,
+        bytes: 28 + nfaces * 64 + texture_count * 32772 + high * 98304 - low * 24576 + extra016 + light_bytes017 - haze_saved020,
         skipped: attempted - drawn - culled,
         culled,
         invalid_faces,
@@ -1072,12 +1599,12 @@ fn texture500(loader:&Loader,id:PackageId,index:usize)->Option<Texture>{
 
 pub fn menu52(root:&Path, theme:i32)->Result500<Vec<u8>> {
     if !(0..=2).contains(&theme){return Err("invalid menu theme".into())}
-    crate::cache514::cached(root,&format!("menu-{theme}"),if theme==0{"matinee-complete74b-fog75"}else if theme==1{"matinee-aw75-vertex-fog"}else{"matinee-fog75"},26<<20,||menu_raw514(root,theme))
+    crate::cache514::cached(root,&format!("menu-{theme}"),if theme==0{"matinee-complete74b-fog75"}else if theme==1{"matinee-aw75-vertex-fog-color016"}else{"matinee-fog75"},26<<20,||menu_raw514(root,theme))
 }
 fn menu_raw514(root:&Path, theme:i32)->Result500<Vec<u8>> {
     let mut out=Vec::new();
     let level=if theme==1{"AWstartup"}else{"Startup"};
-    let result=build500(root,theme==2,level,true,&mut out,false,Some(theme),None);
+    let result=build500(root,theme==2,level,true,&mut out,false,Some(theme),None,None);
     #[cfg(not(target_os="vita"))]
     eprintln!("startup {theme} {result:?} bytes={}",out.len());
     result?;
@@ -1278,9 +1805,7 @@ fn startup52(root:&Path,theme:i32,l:&Loader,map:PackageId,tris:&[Triangle],atlas
             if light.bool("bSpecialLit")||light.bool("bDeleteMe")||light.byte("LightType")==0{continue}
             let radius=light.float("LightRadius").max(light.byte("LightRadius") as f32)*25.;
             let brightness=light.float("LightBrightness").max(light.byte("LightBrightness") as f32)/255.;
-            let h=light.byte("LightHue") as f32*6./256.;
-            let sat=1.-light.byte("LightSaturation") as f32/255.;
-            let col=[0.,4.,2.].map(|s|{let v=(h+s)%6.;1.-sat*(2.-(v-3.).abs()).clamp(0.,1.)});
+            let col=crate::light_chroma016::light_chroma(light.byte("LightHue"),light.byte("LightSaturation"));
             if radius>0. && brightness>0. && lamps.len()<64{
                 lamps.push((Vector::from(light.vector("Location")),radius,brightness,col));
             }
@@ -1481,6 +2006,10 @@ fn labels512(root:&Path)->Result500<[u8;320]>{
 // Decode aligned stripes from mip zero. The game uses its original dimensions
 // for UVs. DXT block rows must not be split even when a box spans two stripes.
 fn tile512(texture:&Texture,pal:Option<&[[u8;4]]>,cut:bool,mask:bool)->Option<(u32,u32,Vec<u8>)>{
+    tile512_edge(texture, pal, cut, mask, TEXTURE_SIDE)
+}
+
+fn tile512_edge(texture:&Texture,pal:Option<&[[u8;4]]>,cut:bool,mask:bool,edge:u32)->Option<(u32,u32,Vec<u8>)>{
     let logical=texture.mips.first()?;
     let mip=texture.mips.iter().find(|m|!m.data.is_empty())?;
     if !(1..=8192).contains(&logical.width)||!(1..=8192).contains(&logical.height){return None}
@@ -1489,21 +2018,21 @@ fn tile512(texture:&Texture,pal:Option<&[[u8;4]]>,cut:bool,mask:bool)->Option<(u
     let fmt=texture.format;
     if fmt.mip_bytes(w,h)>mip.data.len(){return None}
     let table=pal.map(|p|std::array::from_fn(|i|if i==0 && texture.masked{[0;4]}else{p.get(i).copied().unwrap_or_default()}));
-    let mut tile=Vec::with_capacity(TEXTURE_BYTES);
+    let mut tile=Vec::with_capacity((edge * edge * 4) as usize);
     let mut stripe=Vec::new();
     let (mut base,mut end)=(0,0);
-    for y in 0..TEXTURE_SIDE {
-        let top=y*h/TEXTURE_SIDE;
-        let bottom=((y+1)*h/TEXTURE_SIDE).max(top+1);
+    for y in 0..edge {
+        let top=y*h/edge;
+        let bottom=((y+1)*h/edge).max(top+1);
         if bottom>end {
             base=top&!3;
             end=((bottom+3)&!3).max(base+16).min(h);
             let data=mip.data.get(fmt.mip_bytes(w,base)..fmt.mip_bytes(w,end))?;
             stripe=p2_assets::rgba_pixels(fmt,w,end-base,data,table.as_ref())?.2;
         }
-        for x in 0..TEXTURE_SIDE{
-            let left=x*w/TEXTURE_SIDE;
-            let right=((x+1)*w/TEXTURE_SIDE).max(left+1);
+        for x in 0..edge{
+            let left=x*w/edge;
+            let right=((x+1)*w/edge).max(left+1);
             let n=(bottom-top)*(right-left);
             let (mut rgb,mut alpha)=([0u32;3],0u32);
             for row in top-base..bottom-base {
@@ -1841,4 +2370,45 @@ fn join_light75(tris:&[Triangle],shade:&mut [u8])->usize{
         if w>0. && v.is_finite(){let a=(v/w).round().clamp(0.,3.) as u8;changed+=usize::from(*x!=a);*x=a;}
     }
     changed
+}
+
+// Prefilter repeated mortar before packing un-mipped, opaque world tiles.
+// No change to texel count, UVs, draw order or per-frame sampler state.
+fn masonry0112(rgb: &mut [u8], name: &str) -> bool {
+    let n=match rgb.len() {131072=>256,32768=>128,_=>return false};
+    let key=name.to_ascii_lowercase();
+    if !["brick","brik","masonry","cinderblock","blockwall"].iter().any(|k|key.contains(k))
+        || ["sign","graff","window","grate","glass","poster","door","logo","decal"].iter().any(|k|key.contains(k)) {
+        return false;
+    }
+    let pixels: Vec<u16>=rgb.chunks_exact(2).map(|p|u16::from_le_bytes([p[0],p[1]])).collect();
+    // Require high-frequency contrast so already soft walls remain untouched.
+    let lum=|v:u16| ((v>>11)+(v>>5&63)+(v&31)) as i32;
+    let mut edges=0;
+    for y in (0..n).step_by(2) {
+        for x in (0..n).step_by(3) {
+            let i=y*n+x;
+            edges+=(lum(pixels[i])-lum(pixels[i+n])).unsigned_abs();
+        }
+    }
+    if edges < (n*(n+2)/6*4) as u32 {return false;}
+    // Weighted 3x3 with wrapping. Use 10 separate bits per channel.
+    let wide=|p:u16| ((p as u32>>11)<<20)|(((p as u32>>5)&63)<<10)|(p as u32&31);
+    for y in 0..n {
+        let row=|r:usize|(r&(n-1))*n;
+        let (a,b,c)=(row(y+n-1),row(y),row(y+1));
+        let vertical=|x:usize| wide(pixels[a+x])+2*wide(pixels[b+x])+wide(pixels[c+x]);
+        let mut left=vertical(n-1);
+        let mut center=vertical(0);
+        for x in 0..n {
+            let right=vertical((x+1)&(n-1));
+            let v=left+2*center+right+((8<<20)|(8<<10)|8);
+            let dst=(((v>>24)<<11)|(((v>>14)&63)<<5)|((v>>4)&31)) as u16;
+            let i=(b+x)*2;
+            rgb[i..i+2].copy_from_slice(&dst.to_le_bytes());
+            left=center;
+            center=right;
+        }
+    }
+    true
 }

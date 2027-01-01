@@ -21,7 +21,7 @@ pub(super) fn from_cache514(key:&crate::cache514::Key)->Option<Packet53d>{
                 lights.push(x);
             }
             b=&b[12+28*count..];first=false;
-            if &b[..4]!=b"PVS6" && &b[..4]!=b"PVS7"{return false}
+            if &b[..4]!=b"PVS8"{return false}
         }
         packet.write_all(b).is_ok()
     })?;
@@ -32,6 +32,7 @@ pub(super) fn from_cache514(key:&crate::cache514::Key)->Option<Packet53d>{
         map_lights57(lights.as_ptr(),(lights.len()/7)as u32,sky,yaw);
     }
     #[cfg(not(target_os="vita"))]let _=yaw;
+    packet.terrain0112=TerrainRead0112::open(key.terrain0112());
     Some(packet)
 }
 pub(super) fn store514(key:&crate::cache514::Key,packet:&Packet53d){

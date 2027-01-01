@@ -1,9 +1,10 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use p2_assets::{Font, read_font};
 
 use p2_math::{Rotator, Vector};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use crate::native_id::Native;
 use crate::Prop;
 use crate::enums::ERenderStyle;
@@ -31,6 +32,19 @@ pub(crate) struct Canvas {
     paths: FxHashMap<ObjectId, Arc<str>>,
     fonts: FxHashMap<ObjectId, Option<Arc<Font>>>,
     hud_inset: f32,
+    text_metrics020: Vec<Option<TextMetrics020>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TextStyle020 {
+    font: ObjectId,
+    params: [u32; 3],
+}
+
+struct TextMetrics020 {
+    style: TextStyle020,
+    text: Arc<str>,
+    size: [f32; 2],
 }
 
 impl<L: LoaderRef> Vm<L> {
@@ -115,36 +129,68 @@ impl<L: LoaderRef> Vm<L> {
     }
 
     pub(crate) fn canvas_native(&mut self, native: Native, this: Option<ObjectId>, args: &mut [Value]) -> Result<Option<Value>, Error> {
-        if matches!(native, Native::StrLen | Native::TextSize | Native::DrawTextClipped | Native::DrawText)
-            && let Some(font) = this.and_then(|canvas| self.store.object_of(canvas, Prop::Font))
-        {
-            self.load_font(font);
-        }
-        self.media.canvas.native(&mut self.store, native, this, args)
+        let font = match native {
+            Native::StrLen | Native::TextSize | Native::DrawTextClipped | Native::DrawText => {
+                let id = this.and_then(|canvas| self.store.object_of(canvas, Prop::Font));
+                if let Some(id) = id {
+                    self.load_font(id);
+                }
+                id
+            }
+            _ => None,
+        };
+        self.media.canvas.native(&mut self.store, native, this, args, font)
     }
 }
 
 impl Canvas {
-    fn canvas_path(&mut self, store: &ObjectStore, object: ObjectId) -> Arc<str> {
+    fn canvas_path(paths: &mut FxHashMap<ObjectId, Arc<str>>, store: &ObjectStore, object: ObjectId) -> Arc<str> {
         let path = store.object(object).path.as_str();
-        if let Some(kept) = self.paths.get(&object)
+        if let Some(kept) = paths.get(&object)
             && &**kept == path
         {
             return kept.clone();
         }
         let kept: Arc<str> = Arc::from(path);
-        self.paths.insert(object, kept.clone());
+        paths.insert(object, kept.clone());
         kept
     }
 
-    fn canvas_font(&mut self, store: &ObjectStore, canvas: ObjectId) -> CanvasFont {
+    fn canvas_font<'a>(fonts: &'a FxHashMap<ObjectId, Option<Arc<Font>>>, store: &ObjectStore, canvas: ObjectId, font: Option<ObjectId>) -> CanvasFont<'a> {
         let scale = [store.float_of(canvas, Prop::FontScaleX), store.float_of(canvas, Prop::FontScaleY)].map(|s| if s == 0.0 { 1.0 } else { s });
-        let font = store.object_of(canvas, Prop::Font).and_then(|font| self.fonts.get(&font).cloned().flatten().map(|found| (self.canvas_path(store, font), found)));
+        let font = font.and_then(|id| fonts.get(&id)?.as_deref().map(|data| (id, data)));
         CanvasFont { font, scale, space_x: store.float_of(canvas, Prop::SpaceX) }
     }
 
+    fn text_size020(cache: &mut Vec<Option<TextMetrics020>>, font: &CanvasFont<'_>, args: &[Value]) -> [f32; 2] {
+        let Some(Value::Str(text)) = args.first() else { return font.size("") };
+        const SLOTS: usize = 64;
+        // The small cache retains neither oversized transient strings nor font
+        // objects. Each hit checks the entire key, including float bit patterns.
+        // Short counters and labels repeat across frames. One- and two-byte
+        // strings are cheaper to measure directly, as are fallback ASCII runs.
+        let Some((id, _)) = font.font.filter(|_| (3..=96).contains(&text.len())) else {
+            return font.size(text);
+        };
+        let style = TextStyle020 { font: id, params: [font.scale[0], font.scale[1], font.space_x].map(f32::to_bits) };
+        let mut hash = FxHasher::default();
+        style.hash(&mut hash);
+        text.hash(&mut hash);
+        let index = hash.finish() as usize % SLOTS;
+        if cache.is_empty() {
+            cache.resize_with(SLOTS, || None);
+        }
+        let slot = &mut cache[index];
+        if let Some(kept) = slot && kept.style == style && kept.text.as_ref() == text.as_ref() {
+            return kept.size;
+        }
+        let size = font.size(text);
+        *slot = Some(TextMetrics020 { style, text: Arc::clone(text), size });
+        size
+    }
+
     #[expect(clippy::unnecessary_wraps, reason = "every native dispatcher has this shape: `natives::call` returns its result")]
-    fn native(&mut self, store: &mut ObjectStore, native: Native, this: Option<ObjectId>, args: &mut [Value]) -> Result<Option<Value>, Error> {
+    fn native(&mut self, store: &mut ObjectStore, native: Native, this: Option<ObjectId>, args: &mut [Value], font: Option<ObjectId>) -> Result<Option<Value>, Error> {
         let Some(canvas) = this else { return Ok(None) };
         let float_of = |store: &ObjectStore, property: Prop| store.float_of(canvas, property);
         let string = |args: &[Value]| match args.first() {
@@ -158,8 +204,8 @@ impl Canvas {
         };
         match native {
             Native::StrLen | Native::TextSize => {
-                let text=match args.first() {Some(Value::Str(t))=>t.as_ref(),_=>""};
-                let [width,height]=self.canvas_font(store,canvas).size(text);
+                let font = Self::canvas_font(&self.fonts, store, canvas, font);
+                let [width, height] = Self::text_size020(&mut self.text_metrics020, &font, args);
                 for (slot, value) in args.iter_mut().skip(1).zip([width, height]) {
                     *slot = Value::Float(value);
                 }
@@ -168,20 +214,21 @@ impl Canvas {
             Native::DrawTextClipped if self.actors_only81 => return Ok(None),
             Native::DrawTextClipped => {
                 let text = string(args);
-                let font = self.canvas_font(store, canvas);
+                let font = Self::canvas_font(&self.fonts, store, canvas, font);
                 let (org, clip) = ([float_of(store, Prop::OrgX), float_of(store, Prop::OrgY)], [float_of(store, Prop::ClipX), float_of(store, Prop::ClipY)]);
                 let (x, y) = (float_of(store, Prop::CurX).round(), float_of(store, Prop::CurY).round());
                 let (kept, start) = clip_text(x, &font.glyphs(&text).collect::<Vec<_>>(), clip[0]);
                 let height = font.size(&text)[1];
                 if let Some(start) = start.filter(|_| ERenderStyle::from_byte(style(store)) != Some(ERenderStyle::None) && y < clip[1] && y + height > 0.0) {
                     let color = color(store);
-                    self.items.push(CanvasItem::Text { text: kept, position: [org[0] + start, org[1] + y], scale: font.scale, color, font: font.path() });
+                    let path = font.font.as_ref().map(|(id, _)| Self::canvas_path(&mut self.paths, store, *id));
+                    self.items.push(CanvasItem::Text { text: kept, position: [org[0] + start, org[1] + y], scale: font.scale, color, font: path });
                 }
             }
             Native::DrawText => {
                 let text=match args.first() {Some(Value::Str(t))=>t.as_ref(),_=>""};
-                let font = self.canvas_font(store, canvas);
-                let [width, height] = font.size(text);
+                let font = Self::canvas_font(&self.fonts, store, canvas, font);
+                let [width, height] = Self::text_size020(&mut self.text_metrics020, &font, args);
                 if !self.actors_only81 {
                 let position = [float_of(store, Prop::OrgX) + float_of(store, Prop::CurX), float_of(store, Prop::OrgY) + float_of(store, Prop::CurY)];
                 let x = if store.flag_of(canvas, Prop::bCenter) {
@@ -191,7 +238,8 @@ impl Canvas {
                 };
                 if ERenderStyle::from_byte(style(store)) != Some(ERenderStyle::None) {
                     let color = color(store);
-                    self.items.push(CanvasItem::Text { text:text.to_owned(), position: [x, position[1]], scale: font.scale, color, font: font.path() });
+                    let path = font.font.as_ref().map(|(id, _)| Self::canvas_path(&mut self.paths, store, *id));
+                    self.items.push(CanvasItem::Text { text:text.to_owned(), position: [x, position[1]], scale: font.scale, color, font: path });
                 }
                 }
                 if args.get(1).is_some_and(truthy) {
@@ -207,16 +255,27 @@ impl Canvas {
                     Some(&Value::Object(Some(material))) => material,
                     _ => return Ok(None),
                 };
-                let (org, clip) = ([float_of(store, Prop::OrgX), float_of(store, Prop::OrgY)], [float_of(store, Prop::ClipX), float_of(store, Prop::ClipY)]);
+                let clip = [float_of(store, Prop::ClipX), float_of(store, Prop::ClipY)];
                 let at = [float_of(store, Prop::CurX), float_of(store, Prop::CurY)];
-                if let Some((at, size, uv)) = clip_tile(at, [float_arg(args, 1), float_arg(args, 2)], [float_arg(args, 3), float_arg(args, 4), float_arg(args, 5), float_arg(args, 6)], clip) {
-                    if !self.actors_only81 && ERenderStyle::from_byte(style(store)) != Some(ERenderStyle::None) {
-                        let style=style(store);
-                        let material=self.canvas_path(store,material);
-                        let position = [org[0] + at[0], org[1] + at[1]];
-                        let color = color(store);
-                        self.items.push(CanvasItem::Tile { material, position, size, uv, color, style });
-                    }
+                let size = [float_arg(args, 1), float_arg(args, 2)];
+                // In the viewmodel pass the script still observes the clipped
+                // cursor, but UVs and the draw origin are never consumed.
+                let clipped = if self.actors_only81 {
+                    clip_tile_geometry(at, size, clip, |_, _| {})
+                } else {
+                    let uv = [float_arg(args, 3), float_arg(args, 4), float_arg(args, 5), float_arg(args, 6)];
+                    clip_tile(at, size, uv, clip).map(|(at, size, uv)| {
+                        let style = style(store);
+                        if ERenderStyle::from_byte(style) != Some(ERenderStyle::None) {
+                            let material = Self::canvas_path(&mut self.paths, store, material);
+                            let position = [float_of(store, Prop::OrgX) + at[0], float_of(store, Prop::OrgY) + at[1]];
+                            let color = color(store);
+                            self.items.push(CanvasItem::Tile { material, position, size, uv, color, style });
+                        }
+                        (at, size)
+                    })
+                };
+                if let Some((at, size)) = clipped {
                     store.set(canvas, Prop::CurX, Value::Float(at[0] + size[0] + float_of(store, Prop::SpaceX)));
                     store.set(canvas, Prop::CurYL, Value::Float(float_of(store, Prop::CurYL).max(size[1])));
                 }
@@ -227,12 +286,14 @@ impl Canvas {
                     _ => return Ok(None),
                 };
                 let size = [float_arg(args, 1), float_arg(args, 2)];
-                if !self.actors_only81 && ERenderStyle::from_byte(style(store)) != Some(ERenderStyle::None) {
-                    let style=style(store);
-                    let material=self.canvas_path(store,material);
-                    let position = [float_of(store, Prop::OrgX) + float_of(store, Prop::CurX), float_of(store, Prop::OrgY) + float_of(store, Prop::CurY)];
-                    let color = color(store);
-                    self.items.push(CanvasItem::Tile { material, position, size, uv: [float_arg(args, 3), float_arg(args, 4), float_arg(args, 5), float_arg(args, 6)], color, style });
+                if !self.actors_only81 {
+                    let style = style(store);
+                    if ERenderStyle::from_byte(style) != Some(ERenderStyle::None) {
+                        let material = Self::canvas_path(&mut self.paths, store, material);
+                        let position = [float_of(store, Prop::OrgX) + float_of(store, Prop::CurX), float_of(store, Prop::OrgY) + float_of(store, Prop::CurY)];
+                        let color = color(store);
+                        self.items.push(CanvasItem::Tile { material, position, size, uv: [float_arg(args, 3), float_arg(args, 4), float_arg(args, 5), float_arg(args, 6)], color, style });
+                    }
                 }
                 store.set(canvas, Prop::CurX, Value::Float(float_of(store, Prop::CurX) + size[0]));
                 store.set(canvas, Prop::CurYL, Value::Float(size[1]));
@@ -256,30 +317,75 @@ impl Canvas {
     }
 }
 
-struct CanvasFont {
-    font: Option<(Arc<str>, Arc<Font>)>,
+struct CanvasFont<'a> {
+    font: Option<(ObjectId, &'a Font)>,
     scale: [f32; 2],
     space_x: f32,
 }
 
-impl CanvasFont {
-    fn path(&self) -> Option<Arc<str>> {
-        self.font.as_ref().map(|(path, _)| path.clone())
-    }
-
+impl CanvasFont<'_> {
     fn glyphs<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (char, f32)> + 'a {
-        glyph_advances(self.font.as_ref().map(|(_, font)| &**font), text, self.scale[0], self.space_x)
+        glyph_advances(self.font.map(|(_, font)| font), text, self.scale[0], self.space_x)
     }
 
     fn size(&self, text: &str) -> [f32; 2] {
         match &self.font {
             Some((_, font)) => {
-                let height = text.chars().filter_map(|c| font.glyph(c)).fold(0.0_f32, |h, g| h.max(g.v_size as f32));
-                [self.glyphs(text).map(|(_, w)| w).sum::<f32>(), (height * self.scale[1]).trunc()]
+                let mut width = -0.0_f32;
+                let mut height = 0.0_f32;
+                let mut previous = None;
+                let mut color_bytes = 0;
+                for c in text.chars() {
+                    let glyph = font.glyph(c);
+                    // The original height pass includes the characters of a color code.
+                    if let Some(glyph) = glyph {
+                        height = height.max(glyph.v_size as f32);
+                    }
+                    if color_bytes > 0 {
+                        color_bytes -= 1;
+                    } else if c == '\u{1b}' {
+                        color_bytes = 3;
+                    } else if let Some(glyph) = glyph {
+                        let advance = (glyph.u_size as f32 * self.scale[0]).trunc()
+                            + self.space_x + font.kerning as f32;
+                        if let Some(previous) = previous.replace(advance) {
+                            width += previous;
+                        }
+                    }
+                }
+                if let Some(previous) = previous {
+                    width += previous - (self.space_x + font.kerning as f32);
+                }
+                [width, (height * self.scale[1]).trunc()]
             }
             None => [text.chars().count() as f32 * CHAR_WIDTH * self.scale[0], CHAR_HEIGHT * self.scale[1]],
         }
     }
+}
+
+#[test]
+fn cached_text_metrics_follow_font_and_canvas_style() {
+    fn font(width: i32) -> Arc<Font> {
+        let glyph = p2_assets::FontCharacter { start_u: 0, start_v: 0, u_size: width, v_size: 10, texture: 0 };
+        Arc::new(Font { characters: vec![glyph; 128], textures: vec![], kerning: 1, remap: vec![], is_remapped: false })
+    }
+    let mut canvas = Canvas::default();
+    for (id, width, scale, spacing) in [(1, 3, [1., 1.], 0.), (2, 5, [1., 1.], 0.), (2, 5, [1.5, 1.], 0.), (2, 5, [1.5, 2.], 2.)] {
+        let data = font(width);
+        let style = CanvasFont { font: Some((ObjectId::from_index(id), &data)), scale, space_x: spacing };
+        for text in ["1", "300", "Бой💥", "nine text", "xyz\u{1b}ABCzz", &"a".repeat(97)] {
+            let args = [Value::Str(Arc::from(text))];
+            let expected = style.size(text).map(f32::to_bits);
+            for _ in 0..2 {
+                let size = Canvas::text_size020(&mut canvas.text_metrics020, &style, &args);
+                assert_eq!(size.map(f32::to_bits), expected);
+            }
+            if text == "300" {
+                assert!(canvas.text_metrics020.iter().flatten().any(|entry| entry.text.as_ref() == text));
+            }
+        }
+    }
+    assert!(canvas.text_metrics020.iter().flatten().all(|entry| (3..=96).contains(&entry.text.len())));
 }
 
 fn glyph_advances<'a>(font: Option<&'a Font>, text: &'a str, scale: f32, space_x: f32) -> impl Iterator<Item = (char, f32)> + 'a {
@@ -318,26 +424,44 @@ fn inset_hud_items(items: &mut [CanvasItem], inset: f32, narrowed: f32) {
     }
 }
 
-fn clip_tile(mut at: [f32; 2], mut size: [f32; 2], mut uv: [f32; 4], clip: [f32; 2]) -> Option<([f32; 2], [f32; 2], [f32; 4])> {
+enum TileCut {
+    Start { cut: f32, size: f32 },
+    End { keep: f32, size: f32 },
+}
+
+fn clip_tile(at: [f32; 2], size: [f32; 2], mut uv: [f32; 4], clip: [f32; 2]) -> Option<([f32; 2], [f32; 2], [f32; 4])> {
+    let (at, size) = clip_tile_geometry(at, size, clip, |axis, cut| match cut {
+        TileCut::Start { cut, size } => {
+            let texels = uv[axis + 2] * cut / size;
+            uv[axis] += texels;
+            uv[axis + 2] -= texels;
+        }
+        TileCut::End { keep, size } => uv[axis + 2] *= keep / size,
+    })?;
+    Some((at, size, uv))
+}
+
+#[inline]
+fn clip_tile_geometry(mut at: [f32; 2], mut size: [f32; 2], clip: [f32; 2], mut on_cut: impl FnMut(usize, TileCut)) -> Option<([f32; 2], [f32; 2])> {
     for axis in 0..2 {
         if size[axis] <= 0.0 {
             return None;
         }
         if at[axis] < 0.0 {
             let cut = (-at[axis]).min(size[axis]);
-            let texels = uv[axis + 2] * cut / size[axis];
-            uv[axis] += texels;
-            uv[axis + 2] -= texels;
+            on_cut(axis, TileCut::Start { cut, size: size[axis] });
             size[axis] -= cut;
             at[axis] = 0.0;
         }
         if at[axis] + size[axis] > clip[axis] {
             let keep = (clip[axis] - at[axis]).max(0.0);
-            uv[axis + 2] *= keep / size.get(axis).copied().filter(|&s| s > 0.0)?;
+            // This also rejects NaNs, as did the denominator check in clip_tile.
+            let size_before = size.get(axis).copied().filter(|&s| s > 0.0)?;
+            on_cut(axis, TileCut::End { keep, size: size_before });
             size[axis] = keep;
         }
     }
-    (size[0] > 0.0 && size[1] > 0.0).then_some((at, size, uv))
+    (size[0] > 0.0 && size[1] > 0.0).then_some((at, size))
 }
 
 fn clip_text(mut x: f32, glyphs: &[(char, f32)], clip: f32) -> (String, Option<f32>) {
@@ -424,7 +548,7 @@ mod slot_tests {
 
 #[cfg(test)]
 mod clip_tests {
-    use super::{CanvasItem, clip_text, clip_tile, inset_hud_items};
+    use super::{CanvasItem, clip_text, clip_tile, clip_tile_geometry, inset_hud_items};
 
     #[test]
     fn only_a_tile_across_the_narrowed_canvas_fills_the_window() {
@@ -440,6 +564,53 @@ mod clip_tests {
         assert_eq!(clip_tile([90.0, 0.0], [20.0, 10.0], [0.0, 0.0, 64.0, 32.0], [100.0, 5.0]), Some(([90.0, 0.0], [10.0, 5.0], [0.0, 0.0, 32.0, 16.0])));
         assert_eq!(clip_tile([-5.0, 0.0], [20.0, 10.0], [0.0, 0.0, 64.0, 32.0], [100.0, 100.0]), Some(([0.0, 0.0], [15.0, 10.0], [16.0, 0.0, 48.0, 32.0])));
         assert_eq!(clip_tile([120.0, 0.0], [20.0, 10.0], [0.0, 0.0, 64.0, 32.0], [100.0, 100.0]), None);
+    }
+
+    #[test]
+    fn viewmodel_tile_cursor_matches_visually_clipped_tile() {
+        fn reference(mut at: [f32; 2], mut size: [f32; 2], mut uv: [f32; 4], clip: [f32; 2]) -> Option<([f32; 2], [f32; 2], [f32; 4])> {
+            for axis in 0..2 {
+                if size[axis] <= 0.0 {
+                    return None;
+                }
+                if at[axis] < 0.0 {
+                    let cut = (-at[axis]).min(size[axis]);
+                    let texels = uv[axis + 2] * cut / size[axis];
+                    uv[axis] += texels;
+                    uv[axis + 2] -= texels;
+                    size[axis] -= cut;
+                    at[axis] = 0.0;
+                }
+                if at[axis] + size[axis] > clip[axis] {
+                    let keep = (clip[axis] - at[axis]).max(0.0);
+                    uv[axis + 2] *= keep / size.get(axis).copied().filter(|&s| s > 0.0)?;
+                    size[axis] = keep;
+                }
+            }
+            (size[0] > 0.0 && size[1] > 0.0).then_some((at, size, uv))
+        }
+        let values = [f32::NEG_INFINITY, -16.0, -0.0, 0.0, 8.0, 32.0, f32::INFINITY, f32::NAN];
+        let uv = [9.0, -3.0, 77.0, -42.0];
+        for x in values {
+            for w in values {
+                for clip_x in values {
+                    for (y, h, clip_y) in [(0.0, 16.0, 12.0), (-1.0, 9.0, 5.0), (5.0, 4.0, 2.0), (0.0, 0.0, 9.0)] {
+                        let at = [x, y];
+                        let size = [w, h];
+                        let clip = [clip_x, clip_y];
+                        let bits = |at: [f32; 2], size: [f32; 2]| [at.map(f32::to_bits), size.map(f32::to_bits)];
+                        let full = clip_tile(at, size, uv, clip);
+                        let expected = reference(at, size, uv, clip);
+                        let full_bits = |(at, size, uv): ([f32; 2], [f32; 2], [f32; 4])| {
+                            (bits(at, size), uv.map(|v| if v.is_nan() { f32::NAN.to_bits() } else { v.to_bits() }))
+                        };
+                        assert_eq!(full.map(full_bits), expected.map(full_bits), "at={at:?}, size={size:?}, clip={clip:?}");
+                        let view = clip_tile_geometry(at, size, clip, |_, _| {}).map(|(at, size)| bits(at, size));
+                        assert_eq!(view, expected.map(|(at, size, _)| bits(at, size)), "at={at:?}, size={size:?}, clip={clip:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

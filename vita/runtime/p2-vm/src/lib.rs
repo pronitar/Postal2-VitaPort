@@ -167,6 +167,9 @@ pub use object::Object;
 #[derive(Debug,Clone)]
 pub struct Class {
     pub name: NameId,
+    // Script casts use class names, including duplicate names from different packages.
+    // The full, immutable list is shared with the rest of the Class by Shared78.
+    ancestry020: Box<[NameId]>,
     pub package: PackageId,
     pub export: usize,
     pub super_class: Option<ClassId>,
@@ -344,6 +347,8 @@ pub struct Vm<L> {
     pub snapshot84:Option<[u32;6]>,
     pub save_time71:Option<(i32,u64,u64,u64)>,
     pub autosave65:Option<fn(&std::ffi::CStr,bool)>,
+    pub autosave_allowed014:Option<fn()->bool>,
+    manual_autosave014:bool,
     autosave_label78:std::ffi::CString,
     pub room63:Option<fn(u32)->bool>,
     pub retail63:lines63::Lines,
@@ -418,6 +423,7 @@ pub struct PlayedSound {
 
 #[derive(Default)]
 pub(crate) struct Lookups {
+    pub(crate) probed_events: Vec<[Option<states::EventCacheEntry>; 2]>,
     pub(crate) ticks48: Vec<Option<(ClassId, u32, Option<Arc<interp::Function>>)>>,
     pub(crate) members: FxHashMap<(ClassId, PackageId, i32), Option<usize>>,
     pub(crate) names: FxHashMap<(PackageId, usize), NameId>,
@@ -517,7 +523,7 @@ impl<L: LoaderRef> Vm<L> {
             media: Media::default(),
             host: HostIo::default(),
             store: ObjectStore::default(),
-            refs72:Default::default(),tails72:Default::default(),pending78:None,ready84:None,save_room78:None,save_parts75:None,warm_writer_used84:false,snapshot84:None,save_time71:None,autosave65:None,autosave_label78:Default::default(),room63:None,retail63:Default::default(),pending_subtitles96:Vec::new(),sub63:Vec::new(),scene76:None,notice63:None,flash63:None,
+            refs72:Default::default(),tails72:Default::default(),pending78:None,ready84:None,save_room78:None,save_parts75:None,warm_writer_used84:false,snapshot84:None,save_time71:None,autosave65:None,autosave_allowed014:None,manual_autosave014:false,autosave_label78:Default::default(),room63:None,retail63:Default::default(),pending_subtitles96:Vec::new(),sub63:Vec::new(),scene76:None,notice63:None,flash63:None,
             hud_pickup42: None,
             transition_hint45: None,
             dev_unseen410: false,

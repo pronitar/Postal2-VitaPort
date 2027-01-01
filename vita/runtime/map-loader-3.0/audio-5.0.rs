@@ -55,8 +55,8 @@ struct Control {
     cue: Option<Cue>,
     mark68:bool,
     writing71:std::collections::VecDeque<(u64,f32)>,
-    map_pending415: Option<(Entry, Bank)>,
-    map_play415: Option<Cue>,
+    map_pending415: Vec<(Entry, Bank)>,
+    map_play415: Option<Vec<(Entry, Bank)>>,
     pen: bool,
     news: Option<u64>,
     music: Option<bool>,
@@ -69,7 +69,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
     },
     mark68:false,
     writing71:std::collections::VecDeque::new(),
-    map_pending415: None,
+    map_pending415: Vec::new(),
     map_play415: None,
     catalog: None,
     english: false,
@@ -196,12 +196,7 @@ pub(super) fn map_line48(path: &str) {
     };
     #[cfg(not(target_os = "vita"))]
     println!("Map commentary {path} samples={}", entry.samples);
-    c.map_pending415 = Some((entry, bank));
-    #[cfg(not(target_os = "vita"))]
-    {
-        drop(c);
-        audio_map_begin415();
-    }
+    c.map_pending415.push((entry, bank));
 }
 // Completion lines belong to the errand, not the paper or menu button.
 // Start after reading the map. Closing it must not truncate the sentence.
@@ -209,14 +204,57 @@ pub(super) fn map_line48(path: &str) {
 pub extern "C" fn audio_map_begin415() {
     let mut c = CONTROL.lock().unwrap();
     if std::mem::take(&mut c.mark68){c.pen=true;}
-    if let Some((e, b)) = c.map_pending415.take() {
-        c.map_play415 = Some(Cue::Play(e, b, true));
+    if !c.map_pending415.is_empty() {
+        c.map_play415 = Some(std::mem::take(&mut c.map_pending415));
     }
 }
 pub(super) const CHANT415: &str = "Protestors.wm_protest_rws1";
+#[derive(Clone, Copy)]
+struct Listener020 {
+    position: p2_math::Vector,
+    yaw: f32,
+    local_pawn: Option<ObjectId>,
+    cinematic: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Spatial020 {
+    position: p2_math::Vector,
+    radius: f32,
+    voice_radius: f32,
+    max_distance: f32,
+    volume: f32,
+}
+
+impl Spatial020 {
+    fn at(self, listener: Listener020, actor: Option<ObjectId>) -> (f32, f32) {
+        if actor.is_some() && actor == listener.local_pawn {
+            return (self.volume, 0.0);
+        }
+        let delta = self.position - listener.position;
+        let distance = delta.size();
+        if distance > self.max_distance {
+            return (0.0, 0.0);
+        }
+        let [x, y, _]: [f32; 3] = delta.into();
+        let (sin, cos) = listener.yaw.sin_cos();
+        let pan = ((y * cos - x * sin) / distance.max(64.0)).clamp(-1.0, 1.0) * 0.8;
+        let radius = if !listener.cinematic && distance <= 2000.0 {
+            self.voice_radius
+        } else {
+            self.radius
+        };
+        (self.volume * distance_gain0111(distance, radius), pan)
+    }
+}
+
+static CINEMATIC020: AtomicBool = AtomicBool::new(false);
+
 struct Event {
     matinee: bool,
     vince415: bool,
+    spatial020: Option<Spatial020>,
+    max_priority020: bool,
     speech: bool,
     pan: f32,
     key: u64,
@@ -227,9 +265,85 @@ struct Event {
     keep: bool,
     priority: f32,
 }
+impl Event {
+    fn hear_from020(&mut self, listener: Listener020) {
+        let Some(spatial) = self.spatial020 else { return };
+        let (gain, pan) = spatial.at(listener, self.actor);
+        self.gain = gain.min(1.0);
+        self.pan = pan;
+        self.priority = priority020(gain, self.speech, self.max_priority020
+            || (self.actor.is_some() && self.actor == listener.local_pawn));
+    }
+}
+
+fn priority020(gain: f32, speech: bool, foreground: bool) -> f32 {
+    gain + if speech && gain > 0.1 { 1.0 } else { 0.0 }
+         + if foreground { 2.0 } else { 0.0 }
+}
+
 static FIRST_PCM: AtomicBool = AtomicBool::new(false);
-struct Track68 {owner:ObjectId,handle:i32,file:String,radius:f32,volume:f32}
-static TRACK68:Mutex<Option<Track68>>=Mutex::new(None);
+struct Track68 {
+    owner: ObjectId,
+    handle: i32,
+    file: String,
+    radius: f32,
+    volume: f32,
+    legacy: bool,
+    marching_group: bool,
+}
+
+fn track_end020(store: &p2_vm::ObjectStore, track: &Track68) -> Option<&'static str> {
+    let owner = track.owner;
+    if store.is_deleted(owner) {
+        return Some("owner-deleted");
+    }
+    if !track.marching_group {
+        return None;
+    }
+    if store.int_of(owner, "MusicHandle") == 0 {
+        return Some("script-ended");
+    }
+    // The info can outlive its members. Use their live links and marching
+    // state, since the original PawnList remains populated after dispersal.
+    let active = store.objects_of(owner, "PawnList").flatten().any(|pawn| {
+        !store.is_deleted(pawn)
+            && store.int_of(pawn, p2_vm::Prop::Health) > 0
+            && !matches!(store.get(pawn, "bMarching"), Some(p2_vm::Value::Bool(false)))
+            && store.object_of(pawn, p2_vm::Prop::Controller).is_some_and(|controller| {
+                !store.is_deleted(controller) && store.object_of(controller, "MyProtestInfo") == Some(owner)
+            })
+    });
+    (!active).then_some("group-inactive")
+}
+
+static TRACK68: Mutex<Vec<Track68>> = Mutex::new(Vec::new());
+
+const MAX_RADIUS_MULTIPLIER0111: f32 = 100.0;
+
+fn distance_gain0111(distance: f32, radius: f32) -> f32 {
+    if radius > 0.0 && distance < radius * MAX_RADIUS_MULTIPLIER0111 {
+        radius / (radius + 0.9 * (distance - radius).max(0.0))
+    } else {
+        0.0
+    }
+}
+
+fn music_gain0111(volume: f32, distance: f32, radius: f32, legacy: bool) -> f32 {
+    let distance_gain = distance_gain0111(distance, radius);
+    if distance_gain == 0.0 { return 0.0; }
+    // Both 5100 stream modes use GAudioMaxRadiusMultiplier. Legacy fades
+    // from unity; the newer mode fades from the adjusted volume.
+    let past = (distance - radius).max(0.0) / ((MAX_RADIUS_MULTIPLIER0111 - 1.0) * radius);
+    let fade = if legacy { 1.0 } else { volume };
+    volume * distance_gain * (fade - past).clamp(0.0, 1.0)
+}
+
+fn strongest_track0111<T>(tracks: impl Iterator<Item=(T, f32, bool)>) -> Option<(T, f32)> {
+    tracks.filter(|(_, gain, _)| *gain >= 0.01)
+        .max_by(|a, b| (a.2 && a.1 >= 0.025).cmp(&(b.2 && b.1 >= 0.025))
+            .then_with(|| a.1.total_cmp(&b.1)))
+        .map(|(track, gain, _)| (track, gain))
+}
 static STREAM68:Mutex<Option<(String,i32)>>=Mutex::new(None);
 fn song68(file:&str)->Option<String>{
     let file=file.trim();
@@ -241,6 +355,7 @@ struct Queue {
     clear: bool,
     kill_matinee96: bool,
     cut_vince415: bool,
+    listener020: Option<Listener020>,
     chant415: Option<(f32, f32)>,
     events: Vec<Event>,
 }
@@ -249,6 +364,7 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
     clear: false,
     kill_matinee96: false,
     cut_vince415: false,
+    listener020: None,
     chant415: None,
     events: Vec::new(),
 });
@@ -256,15 +372,15 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
 pub fn reset() {
     let catalog = CONTROL.lock().unwrap().catalog.clone();
     if let Some(catalog) = catalog { catalog.clear_headers82(); }
-    *TRACK68.lock().unwrap()=None;
+    TRACK68.lock().unwrap().clear();
     *STREAM68.lock().unwrap()=None;
     PAPER_IN_MOVIE34.store(false, Ordering::Relaxed);
     {
         let mut c = CONTROL.lock().unwrap();
         c.mark68=false;
         c.writing71.clear();
-        c.map_pending415 = None;
-        c.map_play415 = Some(Cue::Stop);
+        c.map_pending415.clear();
+        c.map_play415 = Some(Vec::new());
         c.music = Some(false);
         c.news = None;
         c.pen = false;
@@ -277,6 +393,8 @@ pub fn reset() {
     q.kill_matinee96 = false;
     q.chant415 = None;
     q.cut_vince415 = false;
+    q.listener020 = None;
+    CINEMATIC020.store(false, Ordering::Relaxed);
 }
 
 // The port displays the newspaper at full size immediately. Resolve the
@@ -303,47 +421,112 @@ pub fn drain(
     intro: bool,
     initial: bool,
     camera: Option<ObjectId>,
-    chant: Option<(f32, f32)>, view68:Option<ObjectId>, cine68:bool, emit68:&mut Option<Vec<ObjectId>>,
+    chant: Option<(f32, f32)>, view: super::Camera, cinematic: bool, emit68: &mut Option<Vec<ObjectId>>,
 ) {
     // AmbientSound is a looping actor property, not a PlaySound command.
     // The fly-through listener is the Matinee camera, not the hidden player.
     static TICK513:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
     let tick68=TICK513.fetch_add(1,Ordering::Relaxed);
-    let sample513=tick68%(if intro{6}else{12})==0;
+    let was_cinematic = CINEMATIC020.swap(cinematic, Ordering::Relaxed);
+    let camera_changed = cinematic != was_cinematic;
+    let sample513 = camera_changed || tick68 % (if intro { 6 } else { 12 }) == 0;
+    // Reuse the rendered view. At the two scene boundaries it can still
+    // describe the previous mode, so read the freshly positioned actor.
+    let boundary_actor = if cinematic && camera_changed {
+        vm.scene76.and_then(|scene| vm.store.object_of(scene, p2_vm::Prop::Viewer)).or(camera)
+    } else if camera_changed && view.external {
+        Some(pawn)
+    } else {
+        None
+    };
+    let (position, yaw) = boundary_actor.map_or((view.position.into(), view.yaw), |actor| {
+        let mut position = vm.store.location(actor);
+        if !cinematic {
+            position.z += vm.store.float_of(actor, "EyeHeight");
+        }
+        let facing = if cinematic { actor } else { vm.player().unwrap_or(actor) };
+        let yaw = (vm.store.rotation(facing).yaw as i16) as f32 * (std::f32::consts::TAU / 65536.0);
+        (position, yaw)
+    });
+    let listener = Listener020 {
+        position,
+        yaw,
+        local_pawn: (!cinematic).then_some(pawn),
+        cinematic,
+    };
     let mut ambience=None;
     let mut changed68=false;
-    for command in vm.take_commands(|c|matches!(c,HostCommand::Music(_))){
+    let mut current = TRACK68.lock().unwrap();
+    for command in vm.take_commands(|c|matches!(c,HostCommand::Music(_))).collect::<Vec<_>>(){
         use p2_vm::MusicCommand;
         let HostCommand::Music(command)=command else{continue};
-        let mut current=TRACK68.lock().unwrap();
         match command{
-            MusicCommand::Play{handle,song,actor:Some(owner),radius,volume,..}=>{
-                if let Some(file)=song68(&song){
-                    report_line!("MUSIC68 source={file} radius={radius} handle={handle}");
-                    *current=Some(Track68{owner,handle,file,radius,volume});changed68=true;
+            MusicCommand::Play { handle, song, actor: Some(owner), radius, volume, legacy, .. } => {
+                if let Some(file) = song68(&song) {
+                    report_line!("MUSIC68 source={file} radius={radius} handle={handle} legacy={legacy}");
+                    current.retain(|track| track.handle != handle);
+                    let marching_group = vm.store.is_a(owner, "MarchingInfo");
+                    current.push(Track68 { owner, handle, file, radius, volume, legacy, marching_group });
+                    changed68 = true;
                 }
-            },
-            MusicCommand::Stop{handle,..} if current.as_ref().is_some_and(|c|c.handle==handle)=>{*current=None;changed68=true;},
-            MusicCommand::StopAll{..}=>{*current=None;changed68=true;},
-            _=>{}
+            }
+            MusicCommand::Stop { handle, .. } => {
+                current.retain(|track| {
+                    if track.handle != handle { return true; }
+                    if track.marching_group {
+                        report_line!("MUSIC020 stop handle={handle} reason=script-stop");
+                    }
+                    false
+                });
+                changed68 = true;
+            }
+            MusicCommand::StopAll { .. } => {
+                current.clear();
+                changed68 = true;
+            }
+            _ => {}
         }
     }
-    if sample513||changed68{
-        let mut current=TRACK68.lock().unwrap();
-        if current.as_ref().is_some_and(|c|vm.store.is_deleted(c.owner)){*current=None;}
-        let ear=vm.store.location(camera.or(view68).unwrap_or(pawn));
-        *STREAM68.lock().unwrap()=current.as_ref().map(|t|{
-            let d=(vm.store.location(t.owner)-ear).size();
-            let level=(100.*t.volume*(1.-d/(t.radius.max(1.)*25.)).clamp(0.,1.)) as i32;
-            (t.file.clone(),if cine68{level/5}else{level})
+    current.retain(|track| {
+        let Some(reason) = track_end020(&vm.store, track) else { return true };
+        if track.marching_group {
+            report_line!("MUSIC020 stop handle={} reason={}", track.handle, reason);
+        }
+        changed68 = true;
+        false
+    });
+    if sample513 || changed68 {
+        let ear = listener.position;
+        let room = vm.zone_at(ear).filter(|&zone| Some(zone) != vm.level()
+            && !vm.store.flag_of(zone, "bTerrainZone"));
+        if changed68 {
+            report_line!("MUSIC020 tick={tick68} remaining={}",current.len());
+        }
+        let strongest = strongest_track0111(current.iter().map(|track| {
+            let source = vm.store.location(track.owner);
+            let distance = (source - ear).size();
+            let mut radius = track.radius;
+            if !track.legacy && distance_gain0111(distance, radius) >= 0.01
+                && vm.sound_blocked(ear, source, p2_vm::ESoundOcclusion::of(vm, Some(track.owner)))
+            {
+                radius *= 0.35;
+            }
+            let gain = music_gain0111(track.volume, distance, radius, track.legacy);
+            // Only one Vorbis stream is decoded on Vita. Prefer an audible
+            // source in the listener's room over music bleeding from elsewhere.
+            let local = gain >= 0.025 && room.is_some_and(|zone| vm.zone_at(source) == Some(zone))
+                && !vm.sound_blocked(ear, source, p2_vm::ESoundOcclusion::Bsp);
+            (track, gain, local)
+        }));
+        *STREAM68.lock().unwrap() = strongest.map(|(track, gain)| {
+            let level = (100.0 * gain) as i32;
+            (track.file.clone(), level)
         });
     }
+    drop(current);
     if sample513{
-        let ear=camera.or(view68).unwrap_or(pawn);
-        let view=vm.player_view().ok().flatten();
-        let pos=view.as_ref().map(|v|v.location).unwrap_or_else(||vm.store.location(ear));
-        let yaw=view.map(|v|v.rotation.yaw).unwrap_or_else(||vm.store.rotation(ear).yaw) as i16 as f32 * (std::f32::consts::TAU/65536.);
-        let (sin,cos)=yaw.sin_cos();
+        let pos = listener.position;
+        let (sin, cos) = listener.yaw.sin_cos();
         let mut best=0.005f32;
         if tick68%120==0 || emit68.is_none(){
             *emit68=Some(vm.actors().filter(|&id|!vm.store.is_deleted(id)
@@ -357,16 +540,21 @@ pub fn drain(
             let delta=vm.store.location(id)-pos;
             let radius=vm.store.float_of(id,p2_vm::Prop::SoundRadius);
             let dist=delta.size();
-            if !(radius>0. && dist<radius*25.){continue}
+            if !(radius>0. && dist<radius*MAX_RADIUS_MULTIPLIER0111){continue}
             let volume=(vm.store.float_of(id,p2_vm::Prop::SoundVolume)/255.).clamp(0.,1.);
             let path=&vm.store.object(sound).path;
-            let gain=if path.as_bytes().windows(8).any(|p|p.eq_ignore_ascii_case(b"fountain")){
+            let fountain=path.as_bytes().windows(8).any(|p|p.eq_ignore_ascii_case(b"fountain"));
+            let gain=if fountain{
                 // A continuous point source, with a smooth tail out to 4 radii.
                 // Keep enough headroom in the effects mix for nearby speech.
                 fountain_gain76(volume,dist,radius)
-            }else{volume*(1.-dist/(radius*25.))};
-            let gain=if cine68&&!intro{gain*0.16}else{gain};
+            }else{volume * distance_gain0111(dist, radius)};
             if gain<=best{continue}
+            let mode = p2_vm::ESoundOcclusion::of(vm, Some(id));
+            let gain = if !fountain && vm.sound_blocked(pos, vm.store.location(id), mode) {
+                volume * distance_gain0111(dist, radius * 0.35)
+            } else { gain };
+            if gain <= best { continue; }
             let [x,y,_]:[f32;3]=delta.into();
             let path=&vm.store.object(sound).path;
             let key=codec::key(path);
@@ -389,15 +577,14 @@ pub fn drain(
         q.events.retain(|e| !e.vince415);
         q.cut_vince415 = true;
     }
+    if cinematic || camera_changed {
+        q.listener020 = Some(listener);
+    }
     q.chant415 = chant;
     if sample513 {q.environment513=ambience;}
-    if !intro && events.is_empty() && camera.is_none() && chant.is_none() {
+    if !intro && events.is_empty() && !cinematic && !camera_changed && chant.is_none() {
         return;
     }
-    let listener = vm.store.location(camera.or(view68).unwrap_or(pawn));
-    let yaw = (vm.store.rotation(camera.or(view68).unwrap_or(pawn)).yaw as i16) as f32
-        * (std::f32::consts::TAU / 65536.);
-    let (sin, cos) = yaw.sin_cos();
     for cmd in events {
         if matches!(cmd, HostCommand::KillMatineeSounds) {
             // Kill buffered Matinee sources at the ordered script boundary.
@@ -417,7 +604,6 @@ pub fn drain(
         if initial
             && [
                 "WeaponSounds.weapon_select",
-                "WeaponSounds.shotgun_ejectshell",
                 "WeaponSounds.shotgun_cock",
                 "WeaponSounds.pistol_reload",
                 "WeaponSounds.machinegun_reload",
@@ -433,64 +619,45 @@ pub fn drain(
         if camera.is_some() && vince415 {
             continue;
         }
-        let mut gain = s.volume;
         let key = codec::key(&s.sound);
-        // Intro Matinee uses the off-screen pawn as a sound emitter. Its
-        // coordinates do not represent the cinematic listener. Only these
-        // nine scripted effects bypass pawn distance and stereo panning.
+        // Keep the existing opening cue treatment for the map and narration.
         let movie_fx = intro && (monday_effect48(key)||trailer33(key)||is_dialog48(&s.sound));
         let speech = is_dialog48(&s.sound) || (intro && monday_line32(key));
-        let arcade = s
-            .sound
-            .get(..7)
-            .is_some_and(|s| s.eq_ignore_ascii_case("arcade."));
-        let radio68=package.as_bytes().windows(5).any(|s|s.eq_ignore_ascii_case(b"radio"))
+        let arcade = s.sound.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("arcade."));
+        let radio68 = s.sound.split('.').next().unwrap_or_default()
+            .as_bytes().windows(5).any(|s|s.eq_ignore_ascii_case(b"radio"))
             ||s.sound.as_bytes().windows(11).any(|s|s.eq_ignore_ascii_case(b"policeradio"))
             ||s.sound.as_bytes().windows(9).any(|s|s.eq_ignore_ascii_case(b"cop_radio"));
-        let foreground68=s.actor==Some(pawn)||s.actor==view68||!s.attenuate||s.max_priority;
-        let mut pan = 0.;
-        if !movie_fx && s.attenuate && s.actor != Some(pawn) {
-            if let Some(pos) = s
-                .location
-                .or_else(|| s.actor.map(|id| vm.store.location(id)))
-            {
-                let delta = pos - listener;
-                let dist = delta.size();
-                let [x, y, _]: [f32; 3] = delta.into();
-                pan = ((y * cos - x * sin) / dist.max(64.)).clamp(-1., 1.) * 0.8;
-                // A small retail radius (20 for the trailer dialogue) can bury speech under ambient effects on mono speakers.
-                let radius = if speech && !radio68 && dist <= 2000.0 {
-                    s.radius.max(320.0)
-                } else {
-                    s.radius.max(1.0)
-                };
-                if (radio68&&dist>radius*2.0) || dist > 100.0 * radius || (arcade && dist > radius * 4.) {
-                    continue;
+        let volume = s.volume * if radio68 { 0.25 } else { 1.0 }
+                              * if arcade { 0.5 } else { 1.0 };
+        let spatial = if !movie_fx && s.attenuate {
+            s.location.or_else(|| s.actor.map(|id| vm.store.location(id))).map(|position| {
+                let mut radius = s.radius.max(1.0);
+                let mut voice_radius = if speech && !radio68 { radius.max(320.0) } else { radius };
+                let max_distance = if radio68 { radius * 2.0 }
+                    else if arcade { radius * 4.0 } else { f32::INFINITY };
+                if s.actor.is_some_and(|id| vm.store.is_a(id, "SoundThing"))
+                    && vm.sound_blocked(listener.position, position, s.occlusion)
+                {
+                    radius *= 0.35;
+                    voice_radius *= 0.35;
                 }
-                gain *= radius / (radius + 0.9 * (dist - radius).max(0.0));
-            }
-        }
-        if radio68{gain*=0.25;}
-        if cine68&&!intro {
-            if speech && foreground68 && !radio68{gain=(gain*1.35).max(0.75);}
-            else if !foreground68{gain*=if speech{0.12}else{0.35};}
-        }
-        if arcade {
-            gain *= 0.5;
-        }
+                Spatial020 { position, radius, voice_radius, max_distance, volume }
+            })
+        } else {
+            None
+        };
+        let (gain, pan) = spatial.map_or((volume, 0.0), |source| source.at(listener, s.actor));
         if !(gain > 0.005 && s.pitch.is_finite()) {
             continue;
         }
-        let priority = gain
-            + if speech && gain > 0.1 { 1.0 } else { 0.0 }
-            + if s.max_priority || s.actor == Some(pawn) {
-                2.0
-            } else {
-                0.0
-            };
+        let priority = priority020(gain, speech, s.max_priority
+            || (s.actor.is_some() && s.actor == listener.local_pawn));
         let event = Event {
             matinee: s.matinee,
             vince415,
+            spatial020: spatial,
+            max_priority020: s.max_priority,
             speech,
             pan,
             key,
@@ -660,7 +827,7 @@ struct Mixer {
     catalog: Catalog,
     voices: Vec<Voice>,
     narration: Option<Voice>,
-    comment415: Option<Voice>,
+    comment415: std::collections::VecDeque<Voice>,
     chant415: Option<Voice>,
     pen: Option<Voice>,
     incoming: Vec<Event>,
@@ -690,7 +857,7 @@ impl Mixer {
             opening: std::collections::VecDeque::with_capacity(4),
             voices: Vec::with_capacity(8),
             narration: None,
-            comment415: None,
+            comment415: std::collections::VecDeque::with_capacity(2),
             chant415: None,
             pen: None,
             incoming: Vec::with_capacity(48),
@@ -759,6 +926,8 @@ impl Mixer {
             event: Event {
                 matinee: false,
                 vince415: false,
+                spatial020: None,
+                max_priority020: false,
                 speech: true,
                 key: entry.key,
                 actor: None,
@@ -777,10 +946,9 @@ impl Mixer {
             last: 0,
             block: Box::new([0; 4096]),
         };
-        match comment415 {
-            Some(Cue::Play(e, b, _)) => self.comment415 = Some(speech415(e, b)),
-            Some(Cue::Stop) => self.comment415 = None,
-            None => (),
+        if let Some(lines) = comment415 {
+            self.comment415.clear();
+            self.comment415.extend(lines.into_iter().map(|(entry, bank)| speech415(entry, bank)));
         }
         match cue {
             Some(Cue::Play(entry, other, speech)) => {
@@ -788,6 +956,8 @@ impl Mixer {
                     event: Event {
                         matinee: false,
                         vince415: false,
+                        spatial020: None,
+                        max_priority020: false,
                         speech,
                         key: entry.key,
                         actor: None,
@@ -823,6 +993,8 @@ impl Mixer {
                 event: Event {
                     matinee: false,
                     vince415: false,
+                    spatial020: None,
+                    max_priority020: false,
                     speech: false,
                     key: entry.key,
                     actor: None,
@@ -850,6 +1022,8 @@ impl Mixer {
                 event: Event {
                     matinee: false,
                     vince415: false,
+                    spatial020: None,
+                    max_priority020: false,
                     speech: false,
                     key: entry.key,
                     actor: None,
@@ -913,6 +1087,13 @@ impl Mixer {
                 self.voices.clear();
                 self.opening.clear();
                 q.clear = false;
+            }
+            if let Some(listener) = q.listener020.take() {
+                for event in q.events.iter_mut()
+                    .chain(self.voices.iter_mut().map(|voice| &mut voice.event))
+                {
+                    event.hear_from020(listener);
+                }
             }
             std::mem::swap(&mut q.events, &mut self.incoming);
         }
@@ -1002,10 +1183,10 @@ impl Mixer {
                     self.opening.pop_front();
                 }
             }
-            if self.comment415.as_mut().is_some_and(|v| !render(v)) {
-                self.comment415 = None;
+            if self.comment415.front_mut().is_some_and(|v| !render(v)) {
+                self.comment415.pop_front();
             }
-            if self.ambient.as_mut().is_some_and(|v| !render(v)) {
+            if (self.is_menu || !paused) && self.ambient.as_mut().is_some_and(|v| !render(v)) {
                 self.ambient = None;
             }
             if self.pen.as_mut().is_some_and(|v| !render(v)) {
@@ -1025,6 +1206,7 @@ impl Mixer {
                 if let Some(name)=next{
                     self.local68=if name.is_empty(){None}else{MapMusic34::track414(&self.root68,&format!("Music/{name}"))};
                     if let Some(track)=&mut self.local68{track.playing=true;}
+                    report_line!("MUSIC020 mix file={} open={} level={level}", name, self.local68.is_some());
                     self.active68=name;
                 }
                 if level>0&&let Some(m)=&mut self.local68{
@@ -1180,19 +1362,13 @@ pub(super) fn bank_duration(path: &str) -> Option<f32> {
 
 
 
-pub(super) fn resume68(vm:&super::GameVm){
-    let mut current=TRACK68.lock().unwrap();
-    if current.is_some(){return}
-    let st=&vm.store;
-    for a in vm.actors(){
-        if st.is_deleted(a)||!st.is_a(a,"ProtestorInfo"){continue}
-        let handle=st.int_of(a,"MusicHandle");
-        let Some(p2_vm::Value::Str(name))=st.get(a,"Music") else{continue};
-        if handle==0{continue}
-        if let Some(file)=song68(&name){
-            report_line!("MUSIC68 restore={file} handle={handle}");
-            *current=Some(Track68{owner:a,handle,file,radius:st.float_of(a,"MusicRadius"),volume:st.float_of(a,"MusicVolume")});
-            break
+pub(super) fn resume68(vm: &mut super::GameVm) {
+    if !TRACK68.lock().unwrap().is_empty() { return; }
+    let Some(info) = vm.level().and_then(|level| vm.store.object_of(level, "Game")) else { return };
+    let Some(class) = vm.store.object(info).class else { return };
+    if let Ok(Some(restore)) = vm.find_object_function(info, "RestoreMusicAfterAudioReboot") {
+        if let Err(error) = vm.call(&restore, Some(info), class, []) {
+            report_line!("MUSIC68: unable to restore local tracks: {error}");
         }
     }
 }

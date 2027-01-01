@@ -94,21 +94,28 @@ static Source500 *open_scene(const char *map){
 }
 static int valid_edge54(uint32_t tag){
     unsigned kind=tag>>16,side=tag&65535;
-    return (kind==0||kind==1||kind==3||kind==5||kind==8||kind==9)&&(side==64||side==128||side==256);
+    return ((kind==16||kind==66||kind==67)&&side==128)|| (kind==0||kind==1||kind==3||kind==5||kind==8||kind==9||kind==33||kind==64)&&(side==64||side==128||side==256);
 }
+#include "light-scene-017.h"
 static int header(const Source500 *file,uint32_t *h){
     if(file!=&scene500||cursor500||read_scene21(h,1,28)!=28)return 0;
-    int small=!memcmp(h,"PVS7",4);
+    const int light=!memcmp(h,"PVS8",4);
+    const int small=light||!memcmp(h,"PVS7",4);
     if(!small&&memcmp(h,"PVS6",4))return 0;
     if(!h[1]||h[1]>MAX_TRIANGLES||!h[6]||h[6]>MAX_TEXTURES||h[5]>h[1])return 0;
     size_t pos=28+h[1]*64,bytes=0;
     for(unsigned i=0;i<h[6];i++){
         if(pos>file->length||file->length-pos<4)return 0;
         uint32_t edge;if(!direct_read53d(file,pos,&edge,4))return 0;pos+=4;
-        if(!valid_edge54(edge))return 0;edge&=65535;if(!small&&edge==64)return 0;
-        tile_size58[i]=2*edge*edge;bytes+=tile_size58[i];pos+=2*edge*edge;
+        if(!valid_edge54(edge))return 0;
+        brick_flag0112[i]=(edge>>16)==64;
+        mip_kind018[i]=brick_flag0112[i]?0:(uint8_t)(edge>>16);
+        unsigned kind=edge>>16,anim=kind==16;edge&=65535;if(!small&&edge==64)return 0;
+        tile_size58[i]=kind==67?0:kind==66?16384:2*edge*edge+anim*65536u;
+        bytes+=tile_size58[i];pos+=tile_size58[i]+anim*64u+(kind==66?12u:kind==67?16u:0u);
     }
-    if(pos!=file->length||h[1]*60+bytes>46*1024*1024)return 0;
+    memset(&light_header017,0,sizeof light_header017);
+    if(h[1]*60+bytes>46*1024*1024 || (light?!read_light_header017(file,pos,h[5]):pos!=file->length))return 0;
     texture_bytes=(uint32_t)bytes;
     return 1;
 }

@@ -41,6 +41,8 @@ pub(super) struct SceneActor {
     pub weapon_frame:[f32;12],
     pub pickup_scale:[f32;3],
     pub stride79g:f32,
+    pub head_bones: *const f32,
+    pub head_bone_count: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +71,8 @@ pub(super) struct SceneGameplay {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<SceneActor>() == if cfg!(target_pointer_width="32"){152}else{160});
+    assert!(std::mem::size_of::<SceneActor>() == if cfg!(target_pointer_width="32"){160}else{176});
+    assert!(std::mem::offset_of!(SceneActor, head_bones) == if cfg!(target_pointer_width="32"){152}else{160});
     assert!(std::mem::size_of::<SceneErrand>() == 68);
     assert!(std::mem::size_of::<SceneGameplay>() == 880);
 };
@@ -152,6 +155,7 @@ struct NearbyActor {
     distance_squared: f32,
     scene_actor: SceneActor,
     pawn: Option<ObjectId>,
+    head: Option<ObjectId>,
 }
 
 // Same conservative frustum for pose sampling and overflow selection.
@@ -278,9 +282,24 @@ impl ActorScanner {
         let mut budget=10;
         let mut active_budget=6;
         for (n,a) in self.nearby.iter().zip(&mut frame.actors) {
-            if n.scene_actor.id!=a.id || a.flags&2!=0 || !matches!(a.kind,1|3|4|6) {continue}
+            if n.scene_actor.id!=a.id || !matches!(a.kind,1|3|4|6) {continue}
             let spin74=a.flags&64!=0;
             if !spin74 && !view.sees(a) {continue}
+            // Facial animation is independent of the body skinning budget.
+            if let Some(head) = n.head
+                && a.head_model != 0
+                && let Some(pose) = vm.facial_frames0112(head) {
+                let data = frame.poses41.take(pose.len() * 12);
+                for f in &pose {
+                    data.extend_from_slice(&f.origin);
+                    for axis in &f.axes { data.extend_from_slice(axis); }
+                }
+                if data.iter().all(|n| n.is_finite()) {
+                    a.head_bones = data.as_ptr();
+                    a.head_bone_count = pose.len() as u32;
+                }
+            }
+            if a.flags&2!=0 {continue}
             let id=n.object;
             let scaled=vm.bone_scales(id).any(|(_,s)|s!=1.);
             // Death clips are authoritative even after the near animation budget
@@ -455,12 +474,12 @@ impl ActorScanner {
             let [vx, vy, _]: [f32; 3] = store.vector(object, Prop::Velocity).into();
             let speed = vx.hypot(vy);
             let mut flags=if matches!(candidate.kind,5|7|8|9) {4}else{0};
-            // Dervish movement uses a loop on a movement channel, not the walk cycle.
-            // Expand only render bounds around the player's torso, never the cylinder used in physics.
-            let spin74=candidate.kind==3 && (store.object_of(_player,"AttachedCat")==Some(object)
-                || (0..8).any(|ch|vm.anim_channel(object,ch).is_some_and(|(c,_)|
-                    store.name(c.sequence).eq_ignore_ascii_case("Spin") && c.rate!=0.)));
-            if spin74{flags|=64;}
+            // The authored Dervish mesh has translucent layers that require
+            // the late pass. The cat can replace its mesh before the controller
+            // or animation references have finished unwinding the attack.
+            let spin74 = candidate.kind == 3 && chosen.is_some_and(|mesh|
+                store.object(mesh).path.eq_ignore_ascii_case("AWAnimals.meshDervish"));
+            if spin74 { flags |= 64; }
             let mut head=None;
             let mut weapon_model=0;
             let mut weapon_skin=0;
@@ -549,6 +568,7 @@ impl ActorScanner {
                         * (std::f32::consts::TAU / 65536.0),
                     roll: (rotation.roll as i16) as f32
                         * (std::f32::consts::TAU / 65536.0),
+                    head_bones: std::ptr::null(), head_bone_count: 0,
                     stride79g:-1.,flags, bones, bone_count,weapon_model,weapon_skin,weapon_frame:[0.;12],
                     pickup_scale: if candidate.kind==2 {
                         pickup_scale41(store,object)
@@ -556,6 +576,7 @@ impl ActorScanner {
                     speed: if speed.is_finite() { speed } else { 0.0 },
                 },
                 pawn: matches!(candidate.kind,1|3|4).then_some(object),
+                head,
             });
         }
         let by_distance = |a: &NearbyActor, b: &NearbyActor| {

@@ -169,6 +169,15 @@ pub struct ModelPolygon {
 }
 
 pub fn read_model(pkg: &Package, file: &[u8], export: &Export) -> Result<Model, Error> {
+    read_model_content0112(pkg, file, export, true)
+}
+
+// Sky needs the BSP planes and texture axes. Do not copy render lightmaps again.
+pub fn read_model_sky0112(pkg: &Package, file: &[u8], export: &Export) -> Result<Model, Error> {
+    read_model_content0112(pkg, file, export, false)
+}
+
+fn read_model_content0112(pkg: &Package, file: &[u8], export: &Export, render: bool) -> Result<Model, Error> {
     check_version(pkg)?;
     let licensee = pkg.summary.licensee;
     let mut r = pkg.native_reader(file, export)?;
@@ -207,14 +216,16 @@ pub fn read_model(pkg: &Package, file: &[u8], export: &Export) -> Result<Model, 
     let root_outside = r.i32()? != 0;
     let linked = r.i32()? != 0;
 
-    let sections = array(r, read_bsp_section)?;
-    let light_maps = array(r, read_light_map)?;
-    let light_map_textures = array(r, read_light_map_texture)?;
+    let (sections, light_maps, light_map_textures) = if render {
+        (array(r, read_bsp_section)?, array(r, read_light_map)?, array(r, read_light_map_texture)?)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
 
-    if !r.at_end() {
+    if render && !r.at_end() {
         return Err(invalid("model end", r.pos()));
     }
-    let model = Model {
+    let mut model = Model {
         vectors,
         points,
         nodes,
@@ -233,6 +244,12 @@ pub fn read_model(pkg: &Package, file: &[u8], export: &Export) -> Result<Model, 
         light_maps,
         light_map_textures,
     };
+    if !render {
+        for node in &mut model.nodes {
+            node.section = None;
+            node.light_map = None;
+        }
+    }
     model.validate(export.serial_offset)?;
     Ok(model)
 }
@@ -311,6 +328,10 @@ impl Model {
             .filter(|(_, node)| node.num_vertices > 0)
             .filter_map(|(i, node)| self.polygon(i, node))
             .collect()
+    }
+
+    pub fn polygon_sky0112(&self, index: usize) -> Option<ModelPolygon> {
+        self.polygon(index, self.nodes.get(index)?)
     }
 
     fn polygon(&self, node_index: usize, node: &BspNode) -> Option<ModelPolygon> {

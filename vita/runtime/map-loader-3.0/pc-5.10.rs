@@ -116,7 +116,7 @@ fn caption65(root:&Path,pl:bool,map:&str,day:u8,name:&str,shell:&p2_package::Ini
     format!("{}{}",if name.starts_with('*'){"*"}else{""},fields.join(" - "))
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pc_menu65(path:*const std::ffi::c_char,pl:i32,labels:*mut u8,times:*mut u32,words:*mut u8,maps:*const u8){
+pub unsafe extern "C" fn pc_menu65(path:*const std::ffi::c_char,pl:i32,labels:*mut u8,times:*mut i32,words:*mut u8,maps:*const u8){
     if maps.is_null()||path.is_null()||labels.is_null()||times.is_null()||words.is_null(){return}
     let Ok(s)=(unsafe{std::ffi::CStr::from_ptr(path)}).to_str()else{return};
     let root=Path::new(s);

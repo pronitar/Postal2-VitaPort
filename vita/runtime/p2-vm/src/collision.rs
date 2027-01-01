@@ -63,6 +63,8 @@ pub(crate) struct Primitives {
     pub(crate) physics_volumes: Option<Arc<[ObjectId]>>,
     pub(crate) volume_table: Vec<crate::volumes::VolumeBox>,
     pub(crate) volume_table_frame: Option<u64>,
+    pub(crate) volume_table_next: Vec<crate::volumes::VolumeBox>,
+    pub(crate) volume_grid: crate::volumes::VolumeGrid,
     pub(crate) volumes: FxHashMap<ObjectId, crate::volumes::VolumePlace>,
 }
 
@@ -144,10 +146,11 @@ impl<L: LoaderRef> Vm<L> {
         let primitive = if brush {
             self.store.object_of(actor, Prop::Brush)?
         } else {
+            let mesh = self.store.object_of(actor, Prop::StaticMesh)?;
             if self.store.object_of(actor, Prop::Mesh).is_some() || self.store.flag_of(actor, Prop::bUseCylinderCollision) {
                 return None;
             }
-            self.store.object_of(actor, Prop::StaticMesh)?
+            mesh
         };
         Some((primitive, brush, self.placement(actor)))
     }
@@ -340,8 +343,21 @@ impl<L: LoaderRef> Vm<L> {
         (self.store.object_of(actor, Prop::Brush).is_some() && self.store.is_a(actor, Kind::Volume)) || self.store.is_a(actor, self.script.lookups.class_names.fluid_surface_info)
     }
 
-    pub(crate) fn overlaps_by_primitive(&self, actor: ObjectId) -> bool {
-        self.store.is_a(actor, Kind::Projector) || self.volume_or_fluid(actor) || self.is_encroacher(actor)
+    pub(crate) fn overlap_primitive(&self, actor: ObjectId) -> Option<OverlapPrimitive> {
+        if self.store.is_a(actor, Kind::Projector) {
+            Some(OverlapPrimitive::Projector)
+        } else if self.volume_or_fluid(actor) {
+            Some(OverlapPrimitive::VolumeOrFluid)
+        } else if self.is_encroacher(actor) {
+            Some(OverlapPrimitive::Encroacher)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn primitive_box_overlap(&mut self, primitive: ObjectId, other: ObjectId) -> bool {
+        let (center, extent) = self.encroach_box(other);
+        self.primitive_meets_box(primitive, center, extent)
     }
 
     pub(crate) fn encroach_box(&mut self, actor: ObjectId) -> (Vector, Vector) {
@@ -416,6 +432,14 @@ impl<L: LoaderRef> Vm<L> {
         }
         material
     }
+}
+
+// Matches shapes_overlap's test order. Ties keep the first actor.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OverlapPrimitive {
+    Projector,
+    VolumeOrFluid,
+    Encroacher,
 }
 
 const MATERIAL_SOURCES: [(&str, &str); 3] = [("Modifier", "Material"), ("Shader", "Diffuse"), ("Combiner", "Material1")];

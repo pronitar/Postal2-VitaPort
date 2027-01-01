@@ -31,6 +31,7 @@ pub(crate) struct Karma {
     joints: BTreeMap<ObjectId, kbs::Link>,
     pub(crate) world: Option<World>,
     impacts: Vec<Impact>,
+    gravity_pulls: Vec<(BodyId, Vector)>,
     bodies: BTreeMap<ObjectId, Body>,
     pub(crate) actors: FxHashMap<BodyId, ObjectId>,
     pub(crate) ragdolls: crate::ragdoll::Ragdolls,
@@ -39,6 +40,7 @@ pub(crate) struct Karma {
     failed: FxHashSet<ObjectId>,
     meshes: ObjectTable<Option<Arc<MeshShape>>>,
     static_usx_props: FxHashMap<ObjectId, Option<KMeshProps>>,
+    wreck_usx020: FxHashMap<ObjectId, Option<Arc<MeshShape>>>,
     movers: FxHashMap<ObjectId, (Option<Body>,u64)>,
     statics: FxHashMap<ObjectId, Vec<StaticId>>,
 }
@@ -163,7 +165,7 @@ impl<L: LoaderRef> Vm<L> {
         }
         self.profile_phase("karma: step", phase);
         let phase = self.profile_start();
-        let impacts = std::mem::take(&mut self.karma.impacts);
+        let mut impacts = std::mem::take(&mut self.karma.impacts);
         let part = self.profile_start();
         errors.extend(self.ragdolls_after_step());
         self.profile_phase("karma: ragdolls after step", part);
@@ -176,7 +178,7 @@ impl<L: LoaderRef> Vm<L> {
                 errors.push((self.store.object(actor).path.clone(), e));
             }
         }
-        for impact in impacts {
+        for impact in impacts.drain(..) {
             let Some(&actor) = self.karma.actors.get(&impact.body) else { continue };
             let threshold = self.store.object_of(actor, Prop::KParams).map_or(f32::MAX, |k| self.store.float_of(k, Prop::KImpactThreshold));
             let speed = impact.velocity.size();
@@ -188,6 +190,9 @@ impl<L: LoaderRef> Vm<L> {
             if let Err(e) = self.event(actor, crate::states::Event::KImpact, args) {
                 errors.push((self.store.object(actor).path.clone(), e));
             }
+        }
+        if self.karma.impacts.is_empty() && self.karma.impacts.capacity() < impacts.capacity() {
+            self.karma.impacts = impacts;
         }
         self.profile_phase("karma: after step", phase);
         errors
@@ -261,14 +266,15 @@ impl<L: LoaderRef> Vm<L> {
             return Some(id);
         }
         // A joint is a constraint, never a free body. Discover it once per level.
-        // Only free world-anchored hinges of the retail double doors.
-        let door411=self.store.is_a(actor, "KHinge")
-            && self.store.object_of(actor,"KConstraintActor2").is_none()
-            && matches!(self.store.get(actor,"KHingeType"),Some(Value::Byte(0)))
-            && self.store.object_of(actor,"KConstraintActor1")
-                .and_then(|a| self.store.object_of(a,Prop::StaticMesh))
-                .is_some_and(|m| self.store.object(m).path.eq_ignore_ascii_case("Zo_Greenbelt_Meshes.Junk.zo_dumpsterdoor"));
-        if door411 || self.store.is_a(actor, "KBSJoint") {
+        // A normal hinge has one free axis. The physics builder validates the authored frames.
+        let world_hinge = self.store.is_a(actor, "KHinge")
+            && self.store.object_of(actor, "KConstraintActor2").is_none()
+            && matches!(self.store.get(actor, "KHingeType"), Some(Value::Byte(0)))
+            && self.store.object_of(actor, "KConstraintActor1").is_some_and(|body| {
+                body != actor && !self.store.is_deleted(body)
+                    && self.store.physics_of(body) == Some(EPhysics::Karma)
+            });
+        if world_hinge || self.store.is_a(actor, "KBSJoint") {
             if !self.karma.joint_actors.contains(&actor) { self.karma.joint_actors.push(actor); }
             self.karma.failed.insert(actor);
             return None;
@@ -295,10 +301,18 @@ impl<L: LoaderRef> Vm<L> {
             (at,facing)
         } else {(location,rotation)};
         let mut settle_patrol411 = false;
-        let shapes = self.karma_shapes(actor, &mut settle_patrol411);
+        let mut shapes = self.karma_shapes(actor, &mut settle_patrol411);
+        self.clear_hinge_ceiling020(actor, rotation, &mut shapes);
+        if let Some(safe) = self.saved_wreck_floor020(actor, location, rotation, &shapes) {
+            match self.far_move_actor(actor, safe, crate::Encroachment::Checked) {
+                Ok(true) => self.diagnostics.log.push(format!("Karma restored wreck {} above BSP at {:?}", self.store.object(actor).path, self.store.location(actor))),
+                Ok(false) => (),
+                Err(error) => self.diagnostics.log.push(format!("Karma wreck recovery {}: {error}", self.store.object(actor).path)),
+            }
+        }
         let body = BodyParams {
             shapes,
-            location,
+            location: self.store.location(actor),
             rotation: rotator_to_quat(rotation),
             mass: params.mass,
             linear_damping: params.linear_damping,
@@ -312,9 +326,146 @@ impl<L: LoaderRef> Vm<L> {
         self.karma_world();
         let world = self.karma.world.as_mut()?;
         let id = world.add_body(&body);
-        self.karma.bodies.insert(actor, Body { id, location, rotation });
+        self.karma.bodies.insert(actor, Body { id, location: body.location, rotation });
         self.karma.actors.insert(id, actor);
         Some(id)
+    }
+
+    fn saved_wreck_floor020(&mut self, actor: ObjectId, at: Vector, rotation: Rotator, shapes: &[Shape]) -> Option<Vector> {
+        // Restrict repair to a restored, settled wreck that is demonstrably inside CSG.
+        // The script's OldLocation is the start of its explosion, not a proven safe pose.
+        if !self.store.flag_of(actor, "bStasis") || !self.store.flag_of(actor, "bBlownUp")
+            || self.store.flag_of(actor, Prop::bCollideWorld) || self.store.flag_of(actor, Prop::bCollideWhenPlacing)
+            || !self.store.is_a(actor, "CarExplodable") || !at.size().is_finite()
+            || !self.solid_at020(at)? || shapes.len() < 2
+        { return None; }
+        let name = self.store.object(actor).path.strip_prefix("__pcslot59.")?;
+        let original = format!("{}.{name}", self.map_name);
+        let current_mesh = self.store.object_of(actor, Prop::StaticMesh)?;
+        if self.store.object_of(actor, "BrokenStaticMesh") != Some(current_mesh) { return None; }
+        let (source, index) = self.side_export(&original)?;
+        let (pkg, export) = (&source.package, source.package.exports.get(index)?);
+        if p2_script::class_name(pkg, export) != self.store.name(self.store.object(actor).class_name) { return None; }
+        let original = pkg.read_object(&source.data, export).ok()?;
+        let p2_package::TagValue::Object(mesh) = original.property(pkg, "BrokenStaticMesh")? else { return None };
+        if pkg.object_name(*mesh)? != self.store.object(current_mesh).path.rsplit('.').next()? { return None; }
+        let p2_package::TagValue::Struct { data, .. } = original.property(pkg, "Location")? else { return None };
+        let mut reader = p2_package::Reader::new(data);
+        let origin = Vector::new(reader.f32().ok()?, reader.f32().ok()?, reader.f32().ok()?);
+        const MAX_DRIFT: f32 = 64.0;
+        const MAX_CORRECTION: f32 = 256.0;
+        if !origin.size().is_finite() || (origin.x - at.x).hypot(origin.y - at.y) > MAX_DRIFT
+            || !(0.0..=MAX_CORRECTION).contains(&(origin.z - at.z))
+            || self.solid_at020(origin)?
+        { return None; }
+
+        // Prove the original support and the floor over the saved wreck are the same plane.
+        let authored = self.bsp_line94(origin, origin - Vector::new(0.0, 0.0, 32.0))?;
+        let over = Vector::new(at.x, at.y, origin.z + 8.0);
+        let floor = self.bsp_line94(over, at)?;
+        if authored.normal.z < 0.99 || floor.normal.z < 0.99
+            || (authored.location.z - floor.location.z).abs() > 0.5
+        { return None; }
+
+        // The restored authored parts are available. Preserve the actual saved orientation
+        // and move up only far enough for the lowest point of the rotated hulls to clear.
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for shape in shapes {
+            let Shape::Hull(points) = shape else { return None };
+            for point in points {
+                let point = rotation.rotate((*point).into());
+                if !point.size().is_finite() { return None; }
+                for i in 0..3 {
+                    lo[i] = lo[i].min(point[i]);
+                    hi[i] = hi[i].max(point[i]);
+                }
+            }
+        }
+        let z = floor.location.z - lo[2] + 1.0;
+        if !(0.0..=MAX_CORRECTION).contains(&(z - at.z)) { return None; }
+        let safe = Vector::new(at.x, at.y, z);
+        let centre = safe + Vector::from([0, 1, 2].map(|i| (lo[i] + hi[i]) * 0.5));
+        let extent = Vector::from([0, 1, 2].map(|i| (hi[i] - lo[i]) * 0.5));
+        (!self.world_encroached(centre, extent)).then_some(safe)
+    }
+
+    fn clear_hinge_ceiling020(&self, actor: ObjectId, facing: Rotator, shapes: &mut [Shape]) {
+        // A thin upright leaf can otherwise be pinched by the slab it was fitted under.
+        // Correct a small overlap only when the whole leaf has the same horizontal ceiling.
+        let [Shape::Hull(points)] = shapes else { return };
+        if points.len() != 8 || !self.store.is_a(actor, "KActor") { return; }
+        let bounds = |initial, combine: fn(f32, f32) -> f32| -> [f32; 3] {
+            [0, 1, 2].map(|i| points.iter().map(|p| p[i]).fold(initial, combine))
+        };
+        let (lo, hi) = (bounds(f32::INFINITY, f32::min), bounds(f32::NEG_INFINITY, f32::max));
+        let span: [f32; 3] = [0, 1, 2].map(|i| hi[i] - lo[i]);
+        let long = usize::from(span[1] > span[0]);
+        if span[2] < 64.0 || span[1 - long] > span[long] * 0.25
+            || points.iter().any(|p| (0..3).any(|i| p[i] != lo[i] && p[i] != hi[i]))
+        { return; }
+        let Some(hinge) = self.actors().find(|&joint| {
+            self.store.is_a(joint, "KHinge") && !self.store.is_deleted(joint)
+                && matches!(self.store.get(joint, "KHingeType"), Some(Value::Byte(0)))
+                && self.store.object_of(joint, "KConstraintActor2").is_none()
+                && self.store.object_of(joint, "KConstraintActor1") == Some(actor)
+                && ["KPriAxis1", "KPriAxis2"].into_iter().all(|key|
+                    self.store.vector(joint, key).safe_normal().z.abs() > 0.99)
+        }) else { return };
+        const MAX_OVERLAP: f32 = 4.0;
+        const CLEARANCE: f32 = 0.5;
+        let upright = Rotator { pitch: 0, yaw: facing.yaw, roll: 0 };
+        let pin = self.store.vector(hinge, "KPos1") * p2_physics::UNITS_PER_METER;
+        // The end post of a modular fence crosses the rotation axis. A box extending
+        // all the way to the pin pushes against that post on every solver step, even at
+        // rest. Leave a small collar free on the hinged edge of thin upright leaves.
+        let pin_local: [f32; 3] = pin.into();
+        let width = span[1 - long];
+        let axis = pin_local[long];
+        if width > 0.0 && width <= span[long] / 24.0
+            && (lo[2]..=hi[2]).contains(&pin_local[2])
+            && (lo[1-long]..=hi[1-long]).contains(&pin_local[1-long])
+        {
+            // Only make room for a matching modular jamb at the authored hinge.
+            // A free-standing panel, or an unrelated wall, keeps its full collision.
+            let post = self.store.location(hinge);
+            let mesh = self.store.object_of(actor, Prop::StaticMesh);
+            let has_jamb = mesh.is_some() && self.actors().any(|a| {
+                if a == actor || self.store.is_deleted(a)
+                    || self.store.object_of(a, Prop::StaticMesh) != mesh
+                    || !self.store.flag_of(a, Prop::bStatic)
+                    || !self.store.flag_of(a, Prop::bBlockKarma)
+                { return false; }
+                let delta = post - self.store.location(a);
+                delta.x.abs() <= CLEARANCE && delta.y.abs() <= CLEARANCE
+                    && (delta.z - pin.z).abs() <= CLEARANCE
+            });
+            let collar = width + CLEARANCE;
+            if has_jamb {
+            if (hi[long] - axis).abs() <= CLEARANCE {
+                for p in points.iter_mut() { p[long] = p[long].min(axis - collar); }
+            } else if (lo[long] - axis).abs() <= CLEARANCE {
+                for p in points.iter_mut() { p[long] = p[long].max(axis + collar); }
+            }
+            }
+        }
+        let pivot = self.store.location(hinge) - upright.rotate(pin);
+        let mut ceiling = None::<f32>;
+        for t in [0.2, 0.5, 0.8] {
+            let mut probe = [0, 1, 2].map(|i| 0.5 * (lo[i] + hi[i]));
+            probe[long] = lo[long] + t * span[long];
+            probe[2] = hi[2];
+            let top = pivot + upright.rotate(probe.into());
+            let Some(hit) = self.bsp_line94(top - Vector::new(0.0, 0.0, 2.0 * MAX_OVERLAP),
+                top + Vector::new(0.0, 0.0, MAX_OVERLAP)) else { return };
+            if hit.normal.z > -0.99 || !(0.0..=MAX_OVERLAP).contains(&(top.z - hit.location.z))
+                || ceiling.is_some_and(|z| (z - hit.location.z).abs() > 0.1)
+            { return; }
+            ceiling = Some(hit.location.z);
+        }
+        let Some(ceiling) = ceiling else { return };
+        let top = ceiling - pivot.z - CLEARANCE;
+        for point in points { point[2] = point[2].min(top); }
     }
 
     pub(crate) fn karma_world(&mut self) {
@@ -444,22 +595,30 @@ impl<L: LoaderRef> Vm<L> {
     }
 
     fn karma_gravity(&mut self) {
+        if self.karma.world.is_none() {
+            return;
+        }
+        let mut pulls = std::mem::take(&mut self.karma.gravity_pulls);
         let base = crate::physics::DEFAULT_GRAVITY.z;
         let props = self.karma.bodies.iter().map(|(&actor, body)| (actor, body.id));
         // All links of one skeleton share the same PhysicsVolume for this step.
-        let mut last=None;
-        let mut g=Vector::ZERO;
-        let pulls: Vec<(BodyId, Vector)> = props.chain(self.karma.ragdolls.bodies()).map(|(actor,id)|{
-            if last!=Some(actor){g=self.gravity_of(actor);last=Some(actor);}
-            (id,g)
-        }).collect();
-        let Some(world) = &mut self.karma.world else { return };
-        for (id, pull) in pulls {
+        let mut last = None;
+        let mut gravity = Vector::ZERO;
+        pulls.extend(props.chain(self.karma.ragdolls.bodies()).map(|(actor, id)| {
+            if last != Some(actor) {
+                gravity = self.gravity_of(actor);
+                last = Some(actor);
+            }
+            (id, gravity)
+        }));
+        let world = self.karma.world.as_mut().expect("Karma world present");
+        for (id, pull) in pulls.drain(..) {
             world.set_gravity_scale(id, pull.z / base);
             if pull.x != 0.0 || pull.y != 0.0 {
                 world.add_acceleration(id, Vector::new(pull.x, pull.y, 0.0));
             }
         }
+        self.karma.gravity_pulls = pulls;
     }
 
     /// Unlike retail, every mover that blocks actors blocks Karma bodies, not only those with `bBlockKarma`.
@@ -627,9 +786,33 @@ impl<L: LoaderRef> Vm<L> {
     fn karma_shapes(&mut self, actor: ObjectId, settle_patrol411: &mut bool) -> Vec<Shape> {
         let placement = self.drawn_placement(actor);
         let mesh = self.store.object_of(actor, Prop::StaticMesh).and_then(|mesh| {
-            if let Some(known)=self.karma_mesh(mesh){return Some(known)}
-            // Only dynamic decorations need a Karma hull. Static scenery has
-            // its own collision stream, and may reference very large USX files.
+            let known = self.karma_mesh(mesh);
+            // A reloaded wreck already points at its broken mesh at body creation.
+            let wreck = self.store.flag_of(actor, "bBlownUp")
+                && self.store.object_of(actor, "BrokenStaticMesh") == Some(mesh)
+                && self.store.is_a(actor, "CarExplodable");
+            if wreck && known.as_ref().is_none_or(|shape| shape.props.is_none()) {
+                let path = &self.store.object(mesh).path;
+                return self.karma.wreck_usx020.entry(mesh).or_insert_with(|| {
+                    let (shape, props) = crate::collision::karma_usx65(path)?;
+                    let props = props?;
+                    let geom = &props.geom;
+                    if !shape.use_simple_karma_collision || shape.positions.is_empty()
+                        || shape.positions.iter().flatten().any(|v| !v.is_finite())
+                        || (geom.boxes.is_empty() && geom.cylinders.is_empty()
+                            && geom.spheres.is_empty() && geom.convexes.is_empty())
+                    { return None; }
+                    let bounds = |initial, combine: fn(f32, f32) -> f32| -> Vector {
+                        [0, 1, 2].map(|i| shape.positions.iter().map(|p| p[i]).fold(initial, combine)).into()
+                    };
+                    let (min, max) = (bounds(f32::INFINITY, f32::min), bounds(f32::NEG_INFINITY, f32::max));
+                    Some(Arc::new(MeshShape { props: Some(props), use_simple_collision: true,
+                        min, max, points: shape.positions }))
+                }).clone().or(known);
+            }
+            if known.is_some() { return known; }
+            // Static scenery has its own collision stream. Only dynamic decorations
+            // use the existing direct USX hull fallback.
             let path=&self.store.object(mesh).path;
             if !self.store.is_a(actor,"KActor") {return None}
             let (m,props)=crate::collision::karma_usx65(path)?;

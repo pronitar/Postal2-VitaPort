@@ -4,6 +4,7 @@ param(
     [string]$RustToolchain,
     [string]$MingwBin,
     [string]$LibVita2dSource,
+    [ValidateRange(1,32)][int]$Jobs = 3,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ if ($LibVita2dSource) { $nativeArgs.LibVita2dSource = $LibVita2dSource }
 
 $target = 'armv7-sony-vita-newlibeabihf'
 $manifest = Join-Path $vita 'runtime/Cargo.toml'
-$argsCargo = @('rustc','--bin','runtime-probe-4-16','--locked','--release',
+$argsCargo = @('rustc','--bin','runtime-probe-4-16','--locked','--release','--jobs',"$Jobs",
     '-Zbuild-std=std,panic_abort','--target',$target,'--features','vita-console',
     '--manifest-path',$manifest)
 if ($Offline) { $argsCargo += '--offline' }
@@ -41,10 +42,10 @@ $argsCargo += @('--','-Cdebuginfo=line-tables-only','-Cstrip=none',
     '-Clink-arg=-Wl,--wrap=pte_osSemaphoreCancellablePend',
     '-Clink-arg=-Wl,--defsym=__sce_headroom=0x2000',
     '-Clink-arg=-T',('-Clink-arg=' + (Join-Path $PSScriptRoot 'armvita.x')))
-$objects = 'scene-0.1.3','vita2d_texture-0.1.3','audio-0.1.3','native-threads',
-    'directory-5.3b','debugScreen','vita2d-2.5','vita2d_draw','utils-4.19',
+$objects = 'scene-0.2.0','vita2d_texture-0.2.0','audio-0.2.0','utils-4.19-0.2.0','vita2d-2.5-0.2.0','native-threads',
+    'directory-5.3b','debugScreen','vita2d_draw',
     'clear_f_gxp','clear_v_gxp','color_f_gxp','color_v_gxp','texture_f_gxp',
-    'texture_tint_f_gxp','texture_v_gxp','console-0.1.3'
+    'texture_tint_f_gxp','texture_v_gxp','console-0.2.0'
 foreach ($name in $objects) {
     $object = Get-Item -LiteralPath (Join-Path $BuildDir "$name.o")
     $argsCargo += "-Clink-arg=$($object.FullName)"

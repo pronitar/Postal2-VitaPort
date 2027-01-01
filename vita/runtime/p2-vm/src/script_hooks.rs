@@ -8,6 +8,7 @@ pub(crate) enum ScriptHook {
     FluidHit,
     BodyLocation,
     GroundSpeed,
+    VehicleGroundRecovery020,
 }
 
 const HOOKS: [(&str, usize, ScriptHook); 9] = [

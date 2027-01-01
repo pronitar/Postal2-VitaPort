@@ -37,6 +37,34 @@ pub(super) fn completed_line48(vm:&GameVm, screen:ObjectId)->Option<String>{
     }
 }
 
+// CrossOut3 asks GameInfo whether the player is ready for home. The native
+// screen renders the marks itself, so the script's reveal-history cache can
+// still report a completed errand as unrevealed. Use the live GameInfo.
+pub(super) fn home_line0111(vm: &mut GameVm, screen: ObjectId) -> Option<String> {
+    let s = &vm.store;
+    if s.int_of(screen, "Mode") != 2 || s.flag_of(screen, "bGoFast") {
+        return None;
+    }
+    let (info, _) = info_state28(vm).ok()?;
+    let day = s.object_of(screen, p2_vm::Prop::Day)?;
+    let info_class = s.object(info).class?;
+    let ready = vm.find_object_function(info, "IsPlayerReadyForHome").ok()??;
+    if vm.call(&ready, Some(info), info_class, []).ok()? != Some(Value::Bool(true)) {
+        return None;
+    }
+    if let Some(Value::Str(path)) = vm.store.get(day, "EndOfDayComment")
+        && !path.is_empty() && audio::bank_duration(&path).is_some()
+    {
+        return Some(path.to_string());
+    }
+    let sounds: Vec<_> = vm.store.objects_of(screen, "DudeGoHomeSounds").flatten().collect();
+    let Ok(Some(Value::Int(index))) = vm.call_native(
+        "Rand", Some(screen), &mut [Value::Int(sounds.len() as i32)]
+    ) else { return None };
+    let sound = *sounds.get(usize::try_from(index).ok()?)?;
+    Some(vm.store.object(sound).path.to_string())
+}
+
 // RWSBlock contains two ProtestorInfo emitters for the same recording and
 // six walkers. Keep their retail controller path, spacing and attack script.
 #[derive(Default)]

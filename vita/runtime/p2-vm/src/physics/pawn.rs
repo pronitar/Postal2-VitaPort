@@ -79,18 +79,26 @@ impl<L: LoaderRef> Vm<L> {
     }
 
     pub(crate) fn kill_z(&self, actor: ObjectId) -> Option<f32> {
-        let zone = self.region_of(actor).and_then(|(zone, _, _)| zone).or(self.level)?;
+        let zone = self.region_of(actor).and_then(|(zone, _, _)| zone);
+        self.kill_z_at(zone, || self.store.physics_of(actor))
+    }
+
+    fn kill_z_at(&self, zone: Option<ObjectId>, physics: impl FnOnce() -> Option<EPhysics>) -> Option<f32> {
+        let zone = zone.or(self.level)?;
         // 1337 ZoneInfo has no KillZ. A missing threshold is not sea level.
         self.store.get(zone, Prop::KillZ)?;
         let kill_z = self.store.float_of(zone, Prop::KillZ);
-        let walking = self.store.physics_of(actor) == Some(EPhysics::Walking);
+        let walking = physics() == Some(EPhysics::Walking);
         Some(if self.store.flag_of(zone, Prop::bSoftKillZ) && !walking { kill_z - SOFT_KILL_Z_GRACE } else { kill_z })
     }
 
-    /// A level without zones has no outside here, while retail would count all of it as zone 0.
     pub(crate) fn out_of_world(&self, actor: ObjectId) -> bool {
-        let zone_zero = self.region_of(actor).is_some_and(|(_, _, number)| number == 0);
-        zone_zero && self.has_zones() && !self.store.flag_of(actor, Prop::bIgnoreOutOfWorld)
+        self.out_of_world_in(actor, self.region_of(actor).map(|(_, _, number)| number))
+    }
+
+    /// A level without zones has no outside here, while retail would count all of it as zone 0.
+    fn out_of_world_in(&self, actor: ObjectId, zone_number: Option<u8>) -> bool {
+        zone_number == Some(0) && self.has_zones() && !self.store.flag_of(actor, Prop::bIgnoreOutOfWorld)
     }
 
     pub(crate) fn pawn_physics(&mut self, pawn: ObjectId, delta: f32) -> Result<(), Error> {
@@ -103,15 +111,21 @@ impl<L: LoaderRef> Vm<L> {
             return Ok(());
         }
         let start = self.store.vector(pawn, Prop::Location);
-        if controller.is_some()
-            && self.kill_z(pawn).is_some_and(|kill_z| start[2] < kill_z)
-        {
+        let mut region = controller.map(|_| self.region_of(pawn));
+        if region.is_some_and(|region| {
+            let zone = region.and_then(|(zone, _, _)| zone);
+            self.kill_z_at(zone, || physics).is_some_and(|kill_z| start[2] < kill_z)
+        }) {
             self.event(pawn, crate::states::Event::FellOutOfWorld, Vec::new())?;
             if self.store.is_deleted(pawn) {
                 return Ok(());
             }
+            // A script may move the pawn or write its Region.
+            region = None;
         }
-        if self.store.flag_of(pawn, Prop::bCollideWorld) && self.out_of_world(pawn) {
+        if self.store.flag_of(pawn, Prop::bCollideWorld)
+            && self.out_of_world_in(pawn, region.unwrap_or_else(|| self.region_of(pawn)).map(|(_, _, number)| number))
+        {
             self.event(pawn, crate::states::Event::FellOutOfWorld, Vec::new())?;
             return Ok(());
         }
@@ -148,7 +162,7 @@ impl<L: LoaderRef> Vm<L> {
             let turning = self.store.flag_of(pawn, Prop::bCrawler)
                 || self.store.rotator_of(pawn, Prop::Rotation) != self.store.rotator_of(pawn, Prop::DesiredRotation)
                 || self.store.rotator_of(pawn, Prop::RotationRate).roll > 0
-                || self.is_human_controlled(pawn);
+                || self.store.is_a(controller, Kind::PlayerController);
             if !self.store.flag_of(pawn, Prop::bInterpolating) && !matches!(physics, Some(EPhysics::Karma | EPhysics::KarmaRagDoll)) && turning {
                 self.pawn_rotation(pawn, delta);
             }

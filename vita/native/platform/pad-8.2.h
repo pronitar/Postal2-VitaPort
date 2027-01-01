@@ -69,7 +69,7 @@ static unsigned pad28_touch93(int selector){
 static int pad34_map_selected(void);
 static void open_map41(void);
 static unsigned pad28_input(const SceCtrlData *p,unsigned pressed,uint64_t now,
-                            int toggle,int *crouched,int *panel){
+                            int toggle,int *crouched,int *panel,int touching_use){
     unsigned b=p->buttons;
     unsigned actions=(p->ly<90?2u:0)|(p->ly>166?4u:0)|(p->lx<90?8u:0)|(p->lx>166?16u:0)|
         (b&SCE_CTRL_CROSS?32u:0)|(b&SCE_CTRL_RTRIGGER?128u:0)|
@@ -87,7 +87,7 @@ static unsigned pad28_input(const SceCtrlData *p,unsigned pressed,uint64_t now,
     if(edge&PAD47_ZIPPER)actions|=2048u;
     if(edge&PAD41_HIDE)actions|=1u<<21;
     if((pressed&SCE_CTRL_TRIANGLE)||(edge&PAD41_ITEM)){
-        if(pad34_map_selected())open_map41();else actions|=32768u;
+        if(!touching_use&&pad34_map_selected())open_map41();else actions|=32768u;
     }
     if(toggle){
         if(pressed&SCE_CTRL_CIRCLE)*crouched=!*crouched;

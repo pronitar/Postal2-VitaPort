@@ -44,24 +44,55 @@ impl<L: LoaderRef> Vm<L> {
         let (radius, height) = self.store.collision_size(actor);
         let blocks = self.store.flag_of(actor, Prop::bBlockActors);
         let side = self.overlap_side(actor);
-        let by_primitive = self.overlaps_by_primitive(actor);
+        let primitive = self.overlap_primitive(actor);
         let cylinders = |vm: &Self, other: ObjectId| {
             let (r, h) = vm.store.collision_size(other);
             cylinders_meet(at, vm.store.vector(other, Prop::Location), radius + r, height + h)
         };
-        let can_touch = |vm: &Self, other: ObjectId| {
-            other != actor
-                && !vm.store.is_deleted(other)
-                && vm.store.is_a(other, Kind::Actor)
-                && vm.store.flag_of(other, Prop::bCollideActors)
-                && !(blocks && vm.store.flag_of(other, Prop::bBlockActors))
-                && (by_primitive || cylinders(vm, other) || vm.overlaps_by_primitive(other))
-                && vm.may_overlap_from(side, actor, other)
-        };
+        if !side.blocks_extent && !self.diagnostics.count_work {
+            return;
+        }
         let nearby = self.colliders_near([at[0], at[1]], [at[0], at[1]], radius);
         self.count(crate::profiling::Work::Touch);
         self.count_n(crate::profiling::Work::TouchCandidate, nearby.len());
-        now.extend(nearby.iter().map(|e| e.actor).filter(|&other| can_touch(self, other) && self.shapes_overlap(actor, other)));
+        let mut check_live_shapes = false;
+        for other in nearby.iter().map(|e| e.actor) {
+            if other == actor
+                || (blocks && self.store.flag_of(other, Prop::bBlockActors))
+                || !self.store.flag_of(other, Prop::bCollideActors)
+                || !self.store.is_a(other, Kind::Actor)
+                || self.store.is_deleted(other)
+            {
+                continue;
+            }
+            let other_primitive = self.overlap_primitive(other);
+            if check_live_shapes {
+                if (primitive.is_some() || cylinders(self, other) || other_primitive.is_some())
+                    && self.may_overlap_from(side, actor, other)
+                    && self.shapes_overlap(actor, other)
+                {
+                    now.push(other);
+                }
+                continue;
+            }
+            let tested = match (primitive, other_primitive) {
+                (Some(a), Some(b)) if b < a => Some((other, actor, b)),
+                (Some(a), _) => Some((actor, other, a)),
+                (None, Some(b)) => Some((other, actor, b)),
+                (None, None) if cylinders(self, other) => None,
+                (None, None) => continue,
+            };
+            if self.may_overlap_from(side, actor, other)
+                && tested.is_none_or(|(primitive, other, kind)| {
+                    // A projector may load a material stub. Keep performing
+                    // secondary shape reads from the live store after it.
+                    check_live_shapes = kind == crate::collision::OverlapPrimitive::Projector;
+                    self.primitive_box_overlap(primitive, other)
+                })
+            {
+                now.push(other);
+            }
+        }
         self.give_entries(nearby);
     }
 

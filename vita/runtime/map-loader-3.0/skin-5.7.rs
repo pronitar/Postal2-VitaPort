@@ -4,12 +4,13 @@ struct Rig55 {
     inv: Vec<pose::Frame>,
     attachment: Option<Attachment415>,
     model: Model,
+    vertex_wedges020: Vec<u16>,
 }
 struct Batch55 {
     matrices80:Vec<pose::Frame>,
     source:p2_vm::ViewSource57, total:usize,
     mesh:ObjectId,bytes:usize,key:u32, variant:String, rig:Rig55,
-    pixels:Vec<u16>, dirty:bool, visible:bool, fov:f32,
+    pixels:Vec<u16>, sizes018:[[u16; 2]; VIEW_TEXTURES018], dirty:bool, visible:bool, fov:f32,
     last:Option<p2_vm::NameId>,
     points:Vec<[f32;3]>, wedges:Vec<[f32;3]>, vertices:Vec<[f32;5]>,
 }
@@ -51,26 +52,21 @@ impl Batch55 {
         }
         if self.wedges.len()!=self.rig.model.uv.len() ||
            self.wedges.iter().flatten().any(|v|!v.is_finite()){return None}
-        // The UV and index buffers belong to this immutable rig. A switch
-        // clears the vector in select56 even when the new mesh has equal size.
-        if self.vertices.len()==self.total && self.total>0 {
-            let mut rest=self.vertices.as_mut_slice();
-            for (_,indices) in &self.rig.model.parts {
-                let (block,tail)=rest.split_at_mut_checked(indices.len())?;
-                for (vertex,&i) in block.iter_mut().zip(indices) {
-                    vertex[..3].copy_from_slice(&self.wedges[i as usize]);
-                }
-                rest=tail;
+        // UVs survive consecutive frames of the same rig. park56 clears
+        // this workspace on a switch, even when both vertex counts agree.
+        let vertex_wedges = &self.rig.vertex_wedges020;
+        if self.vertices.len() == vertex_wedges.len() {
+            for (vertex, &wedge) in self.vertices.iter_mut().zip(vertex_wedges) {
+                vertex[..3].copy_from_slice(&self.wedges[usize::from(wedge)]);
             }
-            return rest.is_empty().then_some(());
-        }
-        self.vertices.clear();
-        for (_,indices) in &self.rig.model.parts{
-            for &i in indices {
-                let [x,y,z]=self.wedges[i as usize];
-                let [u,v]=self.rig.model.uv[i as usize];
-                self.vertices.push([x,y,z,u,v]);
-            }
+        } else {
+            self.vertices.clear();
+            self.vertices.extend(vertex_wedges.iter().map(|&wedge| {
+                let wedge = usize::from(wedge);
+                let [x, y, z] = self.wedges[wedge];
+                let [u, v] = self.rig.model.uv[wedge];
+                [x, y, z, u, v]
+            }));
         }
         Some(())
     }
@@ -145,7 +141,7 @@ fn draw55(s:&mut Session,cam:&pose::Frame,bank:usize,item:&p2_vm::CanvasItem)->O
         b.last=Some(ch.sequence);
         #[cfg(not(target_os="vita"))]
         report_line!("VIEW55 mesh={} seq={} bones={} vertices={} fov={} scale={:.4}/{:.4}/{:.4}",
-            s.vm.store.object(mesh).path,s.vm.store.name(ch.sequence),frames.len(),b.vertices.len(),fov,scale.x,scale.y,scale.z);
+            s.vm.store.object(mesh).path,s.vm.store.name(ch.sequence),frames.len(),b.total,fov,scale.x,scale.y,scale.z);
     }
     Some(())
 }
@@ -206,7 +202,7 @@ pub(super) fn sync55(s:&mut Session,view:&Camera){
         std::mem::swap(&mut *buffer,&mut b.vertices);
         if !valid {buffer.clear();}
         #[cfg(not(target_os="vita"))]
-        if valid {report_line!("DUAL85 left={} vertices={}",s.vm.store.object(mesh).path,buffer.len());}
+        if valid {report_line!("DUAL85 left={} vertices={}",s.vm.store.object(mesh).path,b.total);}
     }
     s.vm.recycle_canvas80(items);
 }
@@ -218,19 +214,51 @@ pub extern "C" fn view_refresh55(){
     }
 }
 
+// GXM material runs start at a four-byte boundary, as in models-5.0.c.
+fn index_span020(count: usize) -> usize {
+    count + count % 2
+}
+
+#[test]
+fn view_index_runs_fit_and_stay_aligned_at_bank_limits() {
+    for cap in [1024, 21000] {
+        // Check the largest valid triangular stream and the largest
+        // stream in which all 32 material runs require one padding word.
+        for total in [cap - cap % 3, cap - cap % 6] {
+            let mut offset = 0;
+            let last = total - 31 * 3;
+            for part in 0..32 {
+                let count = if part == 31 { last } else { 3 };
+                assert_eq!(offset % 2, 0);
+                assert!(offset + count <= cap + 32);
+                offset += index_span020(count);
+            }
+            assert_eq!(offset, total + 31 + last % 2);
+        }
+    }
+}
+
 // One draw range per material, with capacities expressed in elements.
+// The index buffer has index_cap drawable elements plus at most one u16
+// of alignment padding per material.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn view_frame55(bank:u32,dst:*mut [f32;5],cap:u32,tex:*mut u16,
-    ranges:*mut [u32;2],fov:*mut f32)->u32 {
-    if dst.is_null() || tex.is_null() || ranges.is_null() || fov.is_null(){return 0}
+pub unsafe extern "C" fn view_frame55(bank:u32,dst:*mut [f32;5],cap:u32,indices:*mut u16,index_cap:u32,tex:*mut u16,
+    ranges:*mut [u32;2],fov:*mut f32,sizes:*mut [[u16;2];VIEW_TEXTURES018])->u32 {
+    if dst.is_null() || indices.is_null() || tex.is_null() || ranges.is_null() || fov.is_null() || sizes.is_null(){return 0}
     let Some(lock)=BANKS55.get(bank as usize) else{return 0};
     let Ok(mut slot)=lock.lock() else{return 0};
     let Some(b)=slot.as_mut() else{return 0};
-    if !b.visible || b.vertices.len()>cap as usize || b.pixels.len()>32*TEXTURE_BYTES/4 || b.rig.model.parts.len()>32{return 0}
+    if !b.visible || b.total>index_cap as usize || b.vertices.len()>cap as usize || b.pixels.len()>VIEW_PIXELS018 || b.rig.model.parts.len()>VIEW_TEXTURES018{return 0}
     unsafe{
         std::ptr::copy_nonoverlapping(b.vertices.as_ptr(),dst,b.vertices.len());
         if b.dirty {
             std::ptr::copy_nonoverlapping(b.pixels.as_ptr(),tex,b.pixels.len());
+            sizes.write(b.sizes018);
+            let mut offset = 0;
+            for (_, part) in &b.rig.model.parts {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), indices.add(offset), part.len());
+                offset += index_span020(part.len());
+            }
             b.dirty=false;
         }
         for (i,(mat,idx)) in b.rig.model.parts.iter().enumerate(){
@@ -239,6 +267,11 @@ pub unsafe extern "C" fn view_frame55(bank:u32,dst:*mut [f32;5],cap:u32,tex:*mut
         *fov=b.fov;
     }
     b.rig.model.parts.len() as u32
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn view_retry018(bank:u32) {
+    if let Some(lock)=BANKS55.get(bank as usize) && let Ok(mut slot)=lock.lock()
+        && let Some(batch)=slot.as_mut() { batch.dirty=true; }
 }
 #[cfg(not(target_os="vita"))]
 pub(super) fn registered55(path:&str)->bool{

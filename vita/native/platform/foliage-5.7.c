@@ -3,7 +3,7 @@
 typedef struct { uint32_t slot,side,source,target,offset; } LeafRecord24;
 typedef struct { float depth; unsigned index; } LeafBatch24;
 _Static_assert(sizeof(LeafRecord24)==20,"P2AL2400 record size");
-static unsigned char leaf_mask24[MAX_TEXTURES];
+static unsigned char leaf_mask24[MAX_TEXTURES],alpha_decal018[MAX_TEXTURES];
 static unsigned char *leaf_base24[MAX_TEXTURES];
 static uint16_t leaf_side24[MAX_TEXTURES];
 static LeafRecord24 leaf_table24[MAX_TEXTURES*2];
@@ -265,6 +265,10 @@ static inline const Batch *leaf_batch94(unsigned i){
 /* Preserve the sorted primitive sequence including ties. No depth sort of
    our own. Indices address the lowest face in a single allocation. */
 typedef struct {unsigned end,first,faces;const uint16_t *idx;} Run94;
+static unsigned cut_page017(unsigned group);
+static int cut_same017(unsigned a,unsigned b);
+static unsigned cut_mesh_tint018(unsigned group);
+static int cut_draw017(SceGxmContext *ctx,unsigned group,const Batch *b,Run94 run);
 static Run94 leaf_run94(unsigned i,unsigned n,float z,int alpha){
     const Batch *b=leaf_batch94(i);
     Run94 single={i+1,b->first,b->n,vita2d_get_linear_indices()};
@@ -275,6 +279,8 @@ static Run94 leaf_run94(unsigned i,unsigned n,float z,int alpha){
         if(alpha&&(!(depth>=z)||fog_boundary94(depth)))break;
         const Batch *next=leaf_batch94(end);
         if(next->mat!=b->mat||faces+next->n>1365)break;
+        if(!alpha && !cut_same017(leaf_batches24[i].index,leaf_batches24[end].index))break;
+        if(alpha && cut_mesh_tint018(leaf_batches24[i].index)!=cut_mesh_tint018(leaf_batches24[end].index))break;
         unsigned first=next->first,last=first+next->n;
         unsigned low=first<lo?first:lo,high=last>hi?last:hi;
         if(high-low>21845||(nslab600>1&&((low>>FACE_SHIFT600)!=((high-1)>>FACE_SHIFT600))))break;
@@ -307,11 +313,43 @@ static unsigned leaf_until416(unsigned i,unsigned n,float z,const float *view){
         fog_until79b(leaf_batches24[i].depth);
         unsigned ix=leaf_batches24[i].index;
         const Batch *b=ix<MAX_BATCHES?groups+ix:parts412+(ix-MAX_BATCHES);
+        unsigned tint018=cut_mesh_tint018(ix);
+        // Keep authored mesh lighting when reconstructed. A missing
+        // lighting record is not a request for the vegetation/daylight tint.
+        if(!tint018)tint018=alpha_decal018[b->mat]?0xffffffffu:plant_tint415(b->mat);
+        if(mip_kind018[b->mat]==66||mip_kind018[b->mat]==67){
+            const vita2d_texture_vertex *draw=face600(b->first);
+            const unsigned count=3*b->n;
+            for(unsigned p=0;p<haze_count020;p++){
+                if(haze020[p].material!=b->mat)continue;
+                tint018=haze020[p].tint;
+                float time=scene_clock016();
+                if(!isfinite(time))break;
+                float u=time*haze020[p].speed[0],v=time*haze020[p].speed[1];
+                if(!isfinite(u)||!isfinite(v))break;
+                u-=floorf(u);v-=floorf(v);
+                unsigned bytes=count*sizeof(*draw);
+                vita2d_texture_vertex *shifted=vita2d_pool_free_space()>bytes+256u?
+                    vita2d_pool_memalign(bytes,16):NULL;
+                if(shifted){
+                    memcpy(shifted,draw,bytes);
+                    for(unsigned vertex=0;vertex<count;vertex++){
+                        shifted[vertex].u+=u;
+                        shifted[vertex].v+=v;
+                    }
+                    draw=shifted;
+                }
+                break;
+            }
+            vita2d_draw_array_textured(tex[b->mat],SCE_GXM_PRIMITIVE_TRIANGLES,draw,count,tint018);
+            i++;
+            continue;
+        }
         Run94 run=leaf_run94(i,n,z,1);
-        if(run.end>i+1&&leaf_indexed94(tex[b->mat],SCE_GXM_PRIMITIVE_TRIANGLES,face600(run.first),3*run.faces,plant_tint415(b->mat),run.idx)){
+        if(run.end>i+1&&leaf_indexed94(tex[b->mat],SCE_GXM_PRIMITIVE_TRIANGLES,face600(run.first),3*run.faces,tint018,run.idx)){
             alpha_saved94+=run.end-i-1;i=run.end;continue;
         }
-        vita2d_draw_array_textured(tex[b->mat],SCE_GXM_PRIMITIVE_TRIANGLES,face600(b->first),3*b->n,plant_tint415(b->mat));
+        vita2d_draw_array_textured(tex[b->mat],SCE_GXM_PRIMITIVE_TRIANGLES,face600(b->first),3*b->n,tint018);
         i++;
     }while(i<n && leaf_batches24[i].depth>=z);
     return i;
@@ -342,7 +380,7 @@ static unsigned drawMasks79g(unsigned n){
     extern int p2_wvp60b(const SceGxmProgramParameter *,int);
     extern int p2_frag60b(const SceGxmProgramParameter *,const float *);
     SceGxmContext *ctx=vita2d_get_context();
-    unsigned keep=0,drawn=0;
+    unsigned keep=0,drawn=0,plain017=0,lit017=0;
     /* This pass has one matrix and three possible tints. Use private mapped
        storage only, never retain a GXM ring reservation across draws. */
     void *matrix94=NULL,*tints94[3]={0};
@@ -358,14 +396,23 @@ static unsigned drawMasks79g(unsigned n){
     for(unsigned i=0;i<n;i++){
         const Batch *b=groups+leaf_batches24[i].index;
         if(solidMask79g[b->mat] && b->n<=1365){
-            unsigned color=plant_tint415(b->mat);
+            unsigned group017=leaf_batches24[i].index;
+            unsigned color=cut_mesh_tint018(group017);
+            if(!color)color=plant_tint415(b->mat);
             float rgba[4]={(color&255)/255.f,((color>>8)&255)/255.f,((color>>16)&255)/255.f,1.f};
-            if(!drawn){
+            Run94 run=leaf_run94(i,n,0,0);
+            if(cut_page017(group017)){
+                plain017=0;
+                if(cut_draw017(ctx,group017,b,run)){
+                    lit017+=run.end-i;drawn+=run.end-i;mask_saved94+=run.end-i-1;
+                    i=run.end-1;continue;
+                }
+            }
+            if(!plain017){
                 sceGxmSetVertexProgram(ctx,_vita2d_textureVertexProgram);
                 sceGxmSetFragmentProgram(ctx,program79g);
+                plain017=1;
             }
-
-            Run94 run=leaf_run94(i,n,0,0);
             unsigned slot=0;
             while(slot<used94&&keys94[slot]!=color)++slot;
             if(slot==used94&&slot<3&&matrix94){
@@ -396,7 +443,7 @@ static unsigned drawMasks79g(unsigned n){
     }
     static int logged;
     if(!logged&&drawn){
-        char msg[100];snprintf(msg,sizeof msg,"CUT79G submitted depth=%u sorted=%u input=%u",drawn,keep,n);
+        char msg[100];snprintf(msg,sizeof msg,"CUT79G submitted depth=%u sorted=%u input=%u lightmap=%u",drawn,keep,n,lit017);
         runtime_console_line(msg);logged=1;
     }
     return keep;

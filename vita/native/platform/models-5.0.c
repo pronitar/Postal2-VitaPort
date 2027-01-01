@@ -1,4 +1,4 @@
-/* PVM3, with PVM2 compatibility. Decode once into GPU-addressable indexed streams. Interpolated instances use
+/* PVM4, with PVM2/PVM3 compatibility. Decode once into GPU-addressable indexed streams. Interpolated instances use
    bounded temporary space, with the same weights on the head socket. */
 extern SceGxmVertexProgram *_vita2d_textureVertexProgram;
 extern SceGxmFragmentProgram *_vita2d_textureFragmentProgram;
@@ -7,7 +7,7 @@ typedef struct {uint32_t tex;uint16_t count,section;const uint16_t *idx;} ModelP
 typedef struct {
     uint32_t key,n,frames,parts,head;
     float socket[12][3];
-    unsigned bones,head_bone;
+    unsigned bones,head_bone,has_rig;
     const unsigned char *rig;
     float head_inv[9];
     vita2d_texture_vertex *vertices;
@@ -58,16 +58,22 @@ static void report_rig_cache419(void){
 }
 /* The first pass bounds-checks the packed file and sizes the GPU allocation.
    The second one expands vertices and copies aligned index lists. */
-static size_t model_parse(const unsigned char *p,const unsigned char *end,unsigned meshes,unsigned textures,unsigned char *gpu,int pvm3,unsigned char *cpu,size_t *rig_size){
+static size_t model_parse(const unsigned char *p,const unsigned char *end,unsigned meshes,unsigned textures,unsigned char *gpu,int version,unsigned char *cpu,size_t *rig_size){
     size_t bytes=0;
     // On pass two, preserve packed UVs beside the existing immutable CPU rig.
     // No persistent pointers into scratch geometry or the uncached GPU block.
-    int16_t *cached83=(gpu&&cpu&&pvm3&&*rig_size)?(int16_t*)(cpu+*rig_size):NULL;
+    int16_t *cached83=(gpu&&cpu&&version>=3&&*rig_size)?(int16_t*)(cpu+*rig_size):NULL;
     for(unsigned i=0;i<meshes;i++){
         if(end-p<20)return 0;
         ActorMesh25 *m=model_meshes+i;
         m->key=model_u32(p);m->n=model_u32(p+4);
-        m->frames=model_u32(p+8);m->parts=model_u32(p+12);m->head=model_u32(p+16);
+        const uint32_t frames=model_u32(p+8);
+        const unsigned face_rig=version>=4 && (frames>>31);
+        m->frames=frames & (face_rig ? 0x7fffffffu : UINT32_MAX);
+        m->has_rig=version>=3 && (m->frames!=1 || face_rig);
+        m->parts=model_u32(p+12);m->head=model_u32(p+16);
+        m->rig=NULL;
+        if(face_rig && m->frames!=1)return 0;
         p+=20;
         if(!m->key||!m->n||m->n>8192||!m->parts||m->parts>32||
            (m->frames!=1&&m->frames!=9&&m->frames!=12&&
@@ -85,7 +91,7 @@ static size_t model_parse(const unsigned char *p,const unsigned char *end,unsign
         bytes=(bytes+15)&~(size_t)15;
         if(gpu){
             m->uv83=NULL;
-            if(m->frames!=1&&cached83){
+            if(m->has_rig&&cached83){
                 m->uv83=cached83;
                 memcpy(cached83,uv,4*m->n);
                 cached83+=2*m->n;
@@ -113,18 +119,17 @@ static size_t model_parse(const unsigned char *p,const unsigned char *end,unsign
             p+=n*2;total+=n;bytes+=(2*n+3)&~3u;
         }
     }
-    if(!pvm3){*rig_size=0;return p==end?bytes:0;}
+    if(version<3){*rig_size=0;return p==end?bytes:0;}
     while((uintptr_t)p&3u){if(p==end||*p++)return 0;}
     const unsigned char *start=p;
     *rig_size=(size_t)(end-start);
     if(cpu)memcpy(cpu,start,*rig_size);
     for(unsigned i=0;i<meshes;i++){
         ActorMesh25 *m=model_meshes+i;
-        m->rig=NULL;
-        if(m->frames==1)continue;
+        if(!m->has_rig)continue;
         if(end-p<16||model_u32(p)!=m->key||model_u32(p+4)!=m->n)return 0;
         m->bones=model_u32(p+8);m->head_bone=model_u32(p+12);p+=16;
-        if(!m->bones||m->bones>1024)return 0;
+        if(!m->bones||m->bones>(m->frames==1?256u:1024u))return 0;
         if(m->head){
             if(m->head_bone>=m->bones||end-p<36)return 0;
             memcpy(m->head_inv,p,36);p+=36;
@@ -225,7 +230,7 @@ static int models_init(const char *path){
     unsigned char *geometry=NULL,*rgb=NULL,*vbo=NULL,*cpu=NULL;
     size_t rig_size=0;
     SceUID uid,vid;
-    if(!read_models341(f,h,20)||(memcmp(h,"PVM2",4)&&memcmp(h,"PVM3",4))||!h[1]||h[1]>320||
+    if(!read_models341(f,h,20)||(memcmp(h,"PVM2",4)&&memcmp(h,"PVM3",4)&&memcmp(h,"PVM4",4))||!h[1]||h[1]>320||
        !h[2]||h[2]>640||h[3]>1024||!h[4]||h[4]>16u*1024*1024)goto bad;
     phase="skin table";request=8*h[3];
     if(!read_models341(f,model_skins,request))goto bad;
@@ -234,15 +239,15 @@ static int models_init(const char *path){
     if(!geometry)goto bad;
     phase="geometry read";if(!read_models341(f,geometry,h[4]))goto bad;
     phase="geometry validation";
-    int pvm3=!memcmp(h,"PVM3",4);
-    size_t bytes=model_parse(geometry,geometry+h[4],h[1],h[2],NULL,pvm3,NULL,&rig_size);
+    const int version=!memcmp(h,"PVM4",4)?4:(!memcmp(h,"PVM3",4)?3:2);
+    size_t bytes=model_parse(geometry,geometry+h[4],h[1],h[2],NULL,version,NULL,&rig_size);
     /* Keep this bound identical to build500. Do not change the PVM3 file-size guard. */
     const size_t max_vertex_bytes96=16u*1024*1024+(campaign27==3 ? 256u*1024 : 0u);
     if(!bytes||bytes>max_vertex_bytes96)goto bad;
     phase="rig RAM";request=rig_size;
     size_t uv83=0;
     if(rig_size){
-        for(unsigned i=0;i<h[1];i++)if(model_meshes[i].frames!=1)uv83+=4*model_meshes[i].n;
+        for(unsigned i=0;i<h[1];i++)if(model_meshes[i].has_rig)uv83+=4*model_meshes[i].n;
         if((rig_size&1)||uv83>512u*1024u)uv83=0;
         cpu=malloc(rig_size+uv83);
         if(!cpu&&uv83){uv83=0;cpu=malloc(rig_size);}
@@ -253,7 +258,7 @@ static int models_init(const char *path){
     if(!vbo)goto bad;
     phase="vertex decode";
     size_t pass83=uv83?rig_size:0;
-    if(model_parse(geometry,geometry+h[4],h[1],h[2],vbo,pvm3,cpu,&pass83)!=bytes||pass83!=rig_size)goto bad;
+    if(model_parse(geometry,geometry+h[4],h[1],h[2],vbo,version,cpu,&pass83)!=bytes||pass83!=rig_size)goto bad;
     snprintf(diagnostic,sizeof diagnostic,"UV83 cache_bytes=%u",(unsigned)uv83);runtime_console_line(diagnostic);
     free(geometry);geometry=NULL;
     unsigned char sides[640];
@@ -467,16 +472,17 @@ static void held58(const SceneActor *a){
    process. Do not retain actor, VM, alias-cache, GXM or bone pointers. */
 #include <psp2/kernel/cpu.h>
 enum { SKIN_JOBS80=24, SKIN_BONES80=112, SKIN_VERTS80=40960 };
+enum { SKIN019_PENDING, SKIN019_RUNNING, SKIN019_READY, SKIN019_CANCELLED, SKIN019_FAILED };
 typedef struct {
     const unsigned char *rig;
     const int16_t *uv83;
-    unsigned n,first,done,mesh95,reused95,weights95;
+    unsigned n,first,state,mesh95,reused95,weights95;
     float bones[12*SKIN_BONES80];
 } SkinJob80;
 static struct {
     SkinJob80 jobs[SKIN_JOBS80];
     vita2d_texture_vertex result[SKIN_VERTS80];
-    unsigned count,busy;
+    unsigned count,state;
     int request,thread;
 } skin80;
 /* The index is owned exclusively by the renderer. Detach all results if
@@ -508,16 +514,28 @@ static void skin_release95(void){
 }
 static unsigned skin_skipped95,skin_reused95,skin_weights95;
 
+/* Readiness and cancellation contend on the same state. A worker whose
+   job was cancelled never evaluates that actor. A job that became ready
+   while the renderer attempted cancellation is usable immediately. */
+static unsigned skin_consume019(unsigned *state){
+    unsigned expected=sched015_state(state);
+    if(expected!=SKIN019_PENDING)return expected;
+    if(__atomic_compare_exchange_n(state,&expected,SKIN019_CANCELLED,0,
+                                   __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return SKIN019_CANCELLED;
+    return expected;
+}
+
 static unsigned skin80_stop91;
 static int skin_thread80(SceSize size,void *arg){
     (void)size;(void)arg;
     for(;;){
         if(sceKernelWaitSema(skin80.request,1,NULL)<0)break;
         if(__atomic_load_n(&skin80_stop91,__ATOMIC_ACQUIRE))break;
-        if(!__atomic_load_n(&skin80.busy,__ATOMIC_ACQUIRE))continue;
+        if(!sched015_change(&skin80.state,SCHED015_QUEUED,SCHED015_RUNNING))continue;
         unsigned built95=0;
         for(unsigned j=0;j<skin80.count;j++){
             SkinJob80 *job=&skin80.jobs[j];
+            if(!sched015_change(&job->state,SKIN019_PENDING,SKIN019_RUNNING))continue;
             const unsigned char *p=job->rig;
             vita2d_texture_vertex *out=skin80.result+job->first;
             const uint16_t *alias95=skin_alias95(job,&built95);
@@ -535,10 +553,11 @@ static int skin_thread80(SceSize size,void *arg){
                 out[i]=(vita2d_texture_vertex){xyz[0],xyz[1],xyz[2],
                     job->uv83?job->uv83[2*i]/1024.f:0.f,job->uv83?job->uv83[2*i+1]/1024.f:0.f};p+=20*n;
             }
-            if(i==job->n)__atomic_store_n(&job->done,1,__ATOMIC_RELEASE);
+            sched015_release(&job->state,i==job->n?SKIN019_READY:SKIN019_FAILED);
         }
-        __atomic_store_n(&skin80.busy,0,__ATOMIC_RELEASE);
+        sched015_release(&skin80.state,SCHED015_IDLE);
     }
+    sched015_release(&skin80.state,SCHED015_STOPPED);
     skin_release95();
     return 0;
 }
@@ -548,19 +567,25 @@ static int init_skin80(void){
     int s=sceKernelCreateSema("P2BonesJob80",0,0,1,NULL);
     if(s<0)return 0;
     skin80.request=s;
-    int t=sceKernelCreateThread("P2Skin80",skin_thread80,0x10000110,48*1024,0,
-              SCE_KERNEL_CPU_MASK_USER_1|SCE_KERNEL_CPU_MASK_USER_2,NULL);
-    if(t<0||sceKernelStartThread(t,0,NULL)<0){
-        if(t>=0)sceKernelDeleteThread(t);
+    int t=sched015_new_thread("P2Skin80",skin_thread80,48*1024,SCHED015_ALL,&skin_mask015);
+    if(t<0){
         sceKernelDeleteSema(s);runtime_console_line("SKIN80 serial");return 0;
     }
+    skin_original_mask019=sceKernelGetThreadCpuAffinityMask(t);
     skin80.thread=t;runtime_console_line("SKIN80 worker ready");return 1;
 }
 static void queue_skin80(void){
     const SkinView95 view95=skin_view95;
     skin_view95.valid=0;
     memset(current_skin80,0,sizeof current_skin80);
-    if(!num_actors||__atomic_load_n(&skin80.busy,__ATOMIC_ACQUIRE))return;
+    if(!num_actors||skin80.thread<0)return;
+    const unsigned state=sched015_state(&skin80.state);
+    if(state!=SCHED015_IDLE){
+#if P2_DEV29
+        if(sched015_busy(state))++skin_work015.busy;
+#endif
+        return;
+    }
     unsigned n=0,verts=0;
     for(unsigned i=0;i<num_actors&&n<SKIN_JOBS80;i++){
         const SceneActor *a=&actors[i];
@@ -574,23 +599,47 @@ static void queue_skin80(void){
         job->mesh95=(unsigned)(m-model_meshes);
         memcpy(job->bones,a->bones,12*m->bones*sizeof(float));
         job->rig=m->rig;job->uv83=m->uv83;job->first=verts;job->n=m->n;
-        __atomic_store_n(&job->done,0,__ATOMIC_RELAXED);
+        __atomic_store_n(&job->state,SKIN019_PENDING,__ATOMIC_RELAXED);
         current_skin80[i]=job;
         verts+=m->n;
     }
-    if(!n||!init_skin80())return;
+    if(!n)return;
     skin80.count=n;
-    __atomic_store_n(&skin80.busy,1,__ATOMIC_RELEASE);
-    if(sceKernelSignalSema(skin80.request,1)<0){
-        __atomic_store_n(&skin80.busy,0,__ATOMIC_RELEASE);return;
+    if(!init_skin80()){
+        memset(current_skin80,0,sizeof current_skin80);
+        return;
     }
+    sched019_skin_affinity(skin80.thread);
+    if(!sched015_submit(&skin80.state,SCHED015_IDLE,skin80.request)){
+        memset(current_skin80,0,sizeof current_skin80);
+        return;
+    }
+    skin_window019.sent+=n;
+#if P2_DEV29
+    skin_work015.sent+=n;
+#endif
     skin_sent80+=n;
 }
 static const vita2d_texture_vertex *skin_ready80(const SceneActor *a,const ActorMesh25 *m){
     SkinJob80 *job=current_skin80[a-actors];
-    if(!job||!__atomic_load_n(&job->done,__ATOMIC_ACQUIRE)||job->rig!=m->rig||job->n!=m->n){
+    if(!job||job->rig!=m->rig||job->n!=m->n){
         ++skin_missed80;return NULL;
     }
+    const unsigned state=skin_consume019(&job->state);
+    if(state!=SKIN019_READY){
+        if(state==SKIN019_CANCELLED||state==SKIN019_RUNNING){
+            ++skin_window019.late;
+#if P2_DEV29
+            ++skin_work015.late;
+            if(state==SKIN019_CANCELLED)++skin_window019.cancelled;
+            else ++skin_window019.running;
+#endif
+        }
+        ++skin_missed80;return NULL;
+    }
+#if P2_DEV29
+    ++skin_work015.used;
+#endif
     skin_reused95+=job->reused95;skin_weights95+=job->weights95;
     ++skin_used80;skin_verts80+=m->n;return skin80.result+job->first;
 }
@@ -603,6 +652,48 @@ static void report_skin80(void){
         skin_skipped95,skin_reused95,skin_weights95);
     runtime_console_line(line);
     skin_skipped95=skin_reused95=skin_weights95=0;
+}
+
+#if P2_DEV29
+static unsigned faces0112[2];
+static void report_faces0112(void){
+    if(!faces0112[0]&&!faces0112[1])return;
+    char line[96];
+    snprintf(line,sizeof line,"LIPS0112 draws_body_vm=%u draws_body_lod=%u",faces0112[0],faces0112[1]);
+    runtime_console_line(line);
+    faces0112[0]=faces0112[1]=0;
+}
+#endif
+
+static void draw_face0112(const ActorMesh25 *m,const SceneActor *a,const float *wvp,unsigned body_lod){
+    const vita2d_texture_vertex *vertices=m->vertices;
+    // Never use the pose of a missing model on the body's default head.
+    if(m->key==a->head_model && m->rig && a->head_bones && m->bones==a->head_bone_count){
+        const unsigned bytes=m->n*sizeof(vita2d_texture_vertex);
+        if(vita2d_pool_free_space()>bytes+196640u){
+            vita2d_texture_vertex *v=vita2d_pool_memalign(bytes,16);
+            if(v){
+                const unsigned char *p=m->rig;
+                for(unsigned i=0;i<m->n;i++){
+                    unsigned n=model_u32(p);p+=4;
+                    float pos[3]={0};
+                    rig_position419(p,n,a->head_bones,pos);p+=20*n;
+                    if(!isfinite(pos[0])||!isfinite(pos[1])||!isfinite(pos[2])){
+                        model_pass70(m,vertices,a->head_skin,a->head_skin1,wvp);
+                        return;
+                    }
+                    v[i]=(vita2d_texture_vertex){pos[0],pos[1],pos[2],
+                        m->uv83?m->uv83[2*i]/1024.f:m->vertices[i].u,
+                        m->uv83?m->uv83[2*i+1]/1024.f:m->vertices[i].v};
+                }
+                vertices=v;
+#if P2_DEV29
+                ++faces0112[body_lod];
+#endif
+            }
+        }
+    }
+    model_pass70(m,vertices,a->head_skin,a->head_skin1,wvp);
 }
 
 static int model_physics26(const ActorMesh25 *m,const SceneActor *a){
@@ -665,7 +756,7 @@ static int model_physics26(const ActorMesh25 *m,const SceneActor *a){
         }
         wvp[12+i]=_vita2d_ortho_matrix[12+i]+x*f[0]+y*f[1]+z*f[2];
     }
-    model_pass70(head,head->vertices,a->head_skin,a->head_skin1,wvp);return 1;
+    draw_face0112(head,a,wvp,0);return 1;
 }
 static int model_draw(const SceneActor *a,float time){
     const ActorMesh25 *m=model_lookup25(a->model);
@@ -701,7 +792,7 @@ static int model_draw(const SceneActor *a,float time){
             for(int j=0;j<3;j++)v[j]=blend26(pose,m->socket[pose.a][j],m->socket[pose.b][j],
                 m->socket[pose.c][j],m->socket[pose.d][j]);
             for(int i=0;i<4;i++)wvp[12+i]+=v[0]*wvp[i]+v[1]*wvp[4+i]+v[2]*wvp[8+i];
-            model_pass70(head,head->vertices,a->head_skin,a->head_skin1,wvp);
+            draw_face0112(head,a,wvp,1);
         }
     }
     return 1;

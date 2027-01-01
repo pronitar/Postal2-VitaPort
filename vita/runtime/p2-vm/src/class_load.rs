@@ -109,8 +109,24 @@ impl<L: LoaderRef> Vm<L> {
         let mem = mem_layout;
         let last_named = |name: &str| layout.properties.iter().rposition(|p| p.name.eq_ignore_ascii_case(name));
         let (name_slot, class_slot) = (last_named("Name"), last_named(CLASS_PROPERTY));
+        let parent = super_class.map(|id| &self.store.class(id).ancestry020[..]).unwrap_or(&[]);
+        let mut lineage = Vec::with_capacity(parent.len()+1);
+        lineage.push(name);
+        lineage.extend_from_slice(parent);
+        #[cfg(debug_assertions)]
+        {
+            // Validate against the actual links on every class load, including imports.
+            let mut cursor = super_class;
+            for expected in &lineage[1..] {
+                let base = self.store.class(cursor.unwrap());
+                assert_eq!(base.name,*expected);
+                cursor = base.super_class;
+            }
+            assert!(cursor.is_none());
+        }
         self.store.classes.push(crate::object_store::Shared78::new(Class {
             name,
+            ancestry020: lineage.into_boxed_slice(),
             package,
             export,
             super_class,

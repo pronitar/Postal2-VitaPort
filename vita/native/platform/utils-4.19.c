@@ -22,45 +22,52 @@ unsigned int get_aligned_size(SceKernelMemBlockType type, unsigned int size)
 	}
 }
 
-void *gpu_alloc(SceKernelMemBlockType type, unsigned int size, unsigned int alignment, unsigned int attribs, SceUID *uid)
+void *try_alloc0111(SceKernelMemBlockType type, unsigned int size, unsigned int alignment,
+                     unsigned int attribs, SceUID *uid, int report)
 {
-	void *mem;
-	unsigned int aligned_size = get_aligned_size(type, size);
-
-	*uid = sceKernelAllocMemBlock("gpu_mem", type, aligned_size, NULL);
-	
-	// Fallbacking to other mem types if out of mem
-	if (*uid < 0) {
-		type = type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW : SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
-		aligned_size = get_aligned_size(type, size);
-		*uid = sceKernelAllocMemBlock("gpu_mem", type, aligned_size, NULL);
-		if (*uid < 0) {
-			type = SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW;
-			aligned_size = get_aligned_size(type, size);
-			*uid = sceKernelAllocMemBlock("gpu_mem", type, aligned_size, NULL);
-			if(*uid<0){gfx_failure("alloc",*uid);return NULL;}
-		}
-	}
-
-	int rc=sceKernelGetMemBlockBase(*uid,&mem);
-	if(rc<0){
-		gfx_failure("base",rc);
-		int released=sceKernelFreeMemBlock(*uid);
-		if(released<0)gfx_failure("release unmapped block",released);
-		*uid=-1;
-		return NULL;
-	}
-
-	rc=sceGxmMapMemory(mem,aligned_size,attribs);
-	if(rc<0){
-		gfx_failure("map",rc);
-		int released=sceKernelFreeMemBlock(*uid);
-		if(released<0)gfx_failure("release unmapped block",released);
-		*uid=-1;
-		return NULL;
-	}
-
-	return mem;
+    (void)alignment; // GXM memory blocks keep their original, type-specific alignment.
+    const SceKernelMemBlockType video=SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW;
+    const SceKernelMemBlockType physical=SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW;
+    const SceKernelMemBlockType uncached=SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW;
+    const SceKernelMemBlockType regular=SCE_KERNEL_MEMBLOCK_TYPE_USER_RW;
+    const SceKernelMemBlockType types[] = {
+        type, type==video ? regular : video,
+        type==uncached ? SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE :
+        type==physical ? regular : physical, physical
+    };
+    int last=-1, first=-1;
+    const char *phase="alloc";
+    *uid=-1;
+    unsigned count=type==uncached?4:3;
+    for(unsigned i=0;i<count;i++){
+        unsigned bytes=get_aligned_size(types[i],size);
+        if(!size || bytes<size)break;
+        SceUID id=sceKernelAllocMemBlock("gpu_mem", types[i], bytes, NULL);
+        if(i==0)first=id;
+        if(id<0){last=id;phase="alloc";continue;}
+        void *base=NULL;
+        int rc=sceKernelGetMemBlockBase(id,&base);
+        phase="base";
+        if(rc>=0 && base){
+            rc=sceGxmMapMemory(base,bytes,attribs);
+            if(rc>=0){*uid=id;return base;}
+            phase="map";
+        }
+        last=rc;
+        int released=sceKernelFreeMemBlock(id);
+        if(released<0){gfx_failure("release unmapped block",released);break;}
+    }
+    if(report){
+        char line[128];
+        snprintf(line,sizeof line,"GXM %s failed 0x%08X bytes=%u type=%08X first=%08X",
+                 phase,(unsigned)last,size,(unsigned)type,(unsigned)first);
+        runtime_console_line(line);
+    }
+    return NULL;
+}
+void *gpu_alloc(SceKernelMemBlockType type,unsigned int size,unsigned int alignment,unsigned int attribs,SceUID *uid)
+{
+    return try_alloc0111(type,size,alignment,attribs,uid,1);
 }
 
 void gpu_free(SceUID uid)

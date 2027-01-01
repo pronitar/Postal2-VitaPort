@@ -11,7 +11,7 @@ static void pair54(unsigned raw_x,unsigned raw_y,float *x,float *y) {
 static void axes54(float out[4],unsigned lx,unsigned ly,unsigned rx,unsigned ry,int sensitivity,int invert){
     float right,down,turn,look;
     pair54(lx,ly,&right,&down);pair54(rx,ry,&turn,&look);
-    float gain=fminf(2.f,fmaxf(.25f,.01f*sensitivity));
+    float gain=.01f*fminf(LOOK_MAX020,fmaxf(LOOK_MIN020,sensitivity));
     out[0]=-down;out[1]=right;
     out[2]=turn*2.1f*gain;
     out[3]=look*(invert?1.f:-1.f)*1.8f*gain;

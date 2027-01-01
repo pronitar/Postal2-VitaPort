@@ -17,12 +17,8 @@ fn map_lighting57(l:&Loader,id:PackageId,level:&str,model:&p2_assets::Model){
         let intensity=props.float("LightBrightness").max(props.byte("LightBrightness")as f32);
         let radius=props.float("LightRadius").max(props.byte("LightRadius")as f32)*25.;
         if intensity<=0.||radius<=0.||!intensity.is_finite()||!radius.is_finite()||!xyz.iter().all(|x|x.is_finite()){continue}
-        let h=props.byte("LightHue")as f32*6./256.;
-        let s=1.-props.byte("LightSaturation")as f32/255.;
-        let rgb=[0.,4.,2.].map(|phase| {
-            let v=(h+phase)%6.;
-            (1.-s*v.min(4.-v).clamp(0.,1.))*(intensity/255.).min(1.)
-        });
+        let rgb=crate::light_chroma016::light_chroma(props.byte("LightHue"),props.byte("LightSaturation"))
+            .map(|channel|channel*(intensity/255.).min(1.));
         if lamps.len()<1024{lamps.push([xyz[0],xyz[1],xyz[2],radius,rgb[0],rgb[1],rgb[2]])}
     }
     record514(&lamps,sky);

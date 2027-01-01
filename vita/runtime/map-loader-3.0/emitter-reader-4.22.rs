@@ -68,6 +68,8 @@ fn emitter(p:&Package,file:&[u8],owner:&str,slot:u32,index:i32)->Option<Emitter4
  let int=|key:&str,default:u32,max:u32|match get(key){
  Some(V::Byte(v)) if (*v as u32)<=max=>Some(*v as u32),
  Some(V::Int(v)) if (*v as u32)<=max=>Some(*v as u32),None=>Some(default),_=>None};
+ // These flags are used by the ambient sprite renderer only.
+ if matches!(get("DisableFogging"), Some(V::Bool(true))) { flags |= 1 << 8; }
  let mut keys=[[0.;2];8];let mut key_count=0;
  if let Some(V::Other{kind:p2_package::tag::ARRAY,data})=get("SizeScale"){
  let mut r=Reader::new(data);let n=r.count().ok()?;
@@ -199,7 +201,7 @@ impl AmbientSource {
 
 // Skip one-shots. The map's continuous flame and smoke use separate layers.
 fn ambient_sprite(p: &Package, file: &[u8], owner: &str, slot: u32, index: i32,
-                  local: bool, fountain: bool) -> Option<Emitter421> {
+                  local: bool) -> Option<Emitter421> {
     let export = p.exports.get(usize::try_from(index.checked_sub(1)?).ok()?)?;
     if p.object_name(export.class_index) != Some("SpriteEmitter") { return None }
     let child = p.read_object(file, export).ok()?;
@@ -208,14 +210,11 @@ fn ambient_sprite(p: &Package, file: &[u8], owner: &str, slot: u32, index: i32,
         || (!local && matches!(property("Disabled"), Some(V::Bool(true)))) {
         return None;
     }
-    if local && !fountain {
-        let V::Object(texture) = property("Texture")? else { return None };
-        let name = p.object_name(*texture)?.to_ascii_lowercase();
-        let mist = ["mist", "smoke", "steam", "haze", "wisp", "fog"].iter().any(|key| name.contains(key));
-        if !mist && !name.starts_with("fire") && !name.starts_with("flame") { return None }
-    }
     let layer = emitter(p, file, owner, slot, index)?;
-    (!local || matches!(layer.style, 1 | 3 | 6)).then_some(layer)
+    // Map layers with manual-only spawning are driven by their scripts.
+    if local && matches!(property("AutomaticInitialSpawning"), Some(V::Bool(false)))
+        && layer.rate <= 0. && layer.initial_rate <= 0. { return None; }
+    (layer.max_particles != 0 && (!local || matches!(layer.style, 1 | 3 | 6))).then_some(layer)
 }
 
 #[cfg(target_os="vita")]
@@ -223,11 +222,12 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
  use std::collections::BTreeMap;
  use p2_script::{Source,Objects};
  use p2_package::TagValue as T;
- #[repr(C)]struct Glow{pos:[f32;3],scale:f32,min:f32,max:f32,brightness:f32,hue:f32,sat:f32,period:f32,phase:f32,kind:u32,slot:u32}
- const _:()=assert!(std::mem::size_of::<Glow>()==52);
+ #[repr(C)]
+ struct Glow { pos:[f32;3], half_base:[f32;2], min_factor:f32, max_factor:f32, reach_sq:f32, rgb:[f32;3], slot:u32 }
+ const _:()=assert!(std::mem::size_of::<Glow>()==48);
  unsafe extern "C"{
     fn atm_reset75();
-    fn atm_sheet75(slot:u32,data:*const u8,w:u32,h:u32)->i32;
+    fn atm_sheet75(slot:u32,data:*const u8,w:u32,h:u32,corona:i32)->i32;
     fn atm_lamps75(data:*const Glow,n:u32);
     fn atm_weather75(data:*const Emitter421,slot:u32,rain:i32);
  }
@@ -237,6 +237,7 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
  let Some(mid)=vm.active_package75().or_else(||l.loaded_id(&s.map)) else{report_line!("ATM75 missing level {}",s.map);return Vec::new()};
  let level=l.package(mid);
  report_line!("ATM75 active map={} package={}",s.map,level.name);
+ let mut corona_slots = 0u32;
  let p=&level.package;
  let mut shapes=BTreeMap::<String,u32>::new();
  let mut lamps=Vec::new();let mut weather=Vec::new();let mut live=Vec::new();
@@ -264,7 +265,7 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
     };
     if flag("bDeleteMe"){continue}
     if air||local{
-        if weather.len()>=24||flag("AutoDestroy"){continue}
+        if weather.len()>=96||flag("AutoDestroy"){continue}
         if air && (flag("bDisabled") || flag("bHidden")) { continue }
         let Some(T::Other{kind:p2_package::tag::ARRAY,data})=get("Emitters") else{continue};
         let mut r=Reader::new(data);
@@ -291,8 +292,8 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
         let fountain76=spray76&&wave76;
         for (j,&index) in children76.iter().enumerate(){
 
-            if index<=0||weather.len()>=24||local&&weather.len()>=20{continue}
-            let Some(def) = ambient_sprite(p, &level.data, cls, j as u32, index, local, fountain76)
+            if index<=0||weather.len()>=96||local&&weather.len()>=92{continue}
+            let Some(def) = ambient_sprite(p, &level.data, cls, j as u32, index, local)
                 else { continue };
             let key=std::str::from_utf8(&def.texture).unwrap_or("").trim_end_matches('\0');
             let name=p.name(e.object_name);
@@ -315,11 +316,21 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
         }
         continue
     }
-    if !flag("bCorona")||fl("LightType",1.)==0.||lamps.len()>=1024{continue}
+    if !flag("bCorona")||lamps.len()>=1024{continue}
     let Some(r)=first("Skins").filter(|&x|x<0) else{continue};
     let Some(pos)=vector(get("Location")) else{continue};
     let Some(slot)=surface(p2_package::import_path(p,r.unsigned_abs() as usize-1)) else{continue};
-    lamps.push(Glow{pos,scale:fl("DrawScale",0.125),min:fl("MinCoronaSize",0.),max:fl("MaxCoronaSize",1000.),brightness:fl("LightBrightness",64.),hue:fl("LightHue",0.),sat:fl("LightSaturation",255.),period:fl("LightPeriod",32.),phase:fl("LightPhase",0.),kind:if flag("bDynamicLight"){fl("LightType",1.) as u32}else{1},slot});
+    let draw_scale=fl("DrawScale",0.125)*512.;
+    let Some(axis)=get("DrawScale3D").map_or(Some([1.;3]), |value| vector(Some(value))) else { continue };
+    let half_base=[axis[0]*draw_scale,axis[1]*draw_scale];
+    let min_factor=(fl("MinCoronaSize",0.)/10.).max(0.01);
+    let max_factor=(fl("MaxCoronaSize",1000.)/10.).max(min_factor);
+    let radius=fl("LightRadius",64.).max(0.);
+    let reach_sq=if radius==0.{f32::INFINITY}else{(25.*(radius.trunc()+1.)).powi(2)};
+    if !half_base.iter().all(|n|n.is_finite()&&*n>0.){continue}
+    let rgb=crate::light_chroma016::light_chroma(fl("LightHue",0.) as u8,fl("LightSaturation",255.) as u8);
+    corona_slots |= 1 << slot;
+    lamps.push(Glow{pos,half_base,min_factor,max_factor,reach_sq,rgb,slot});
  }
  if shapes.is_empty(){return live}
  let mut gfx=l.clone();gfx.graphics500=true;
@@ -341,7 +352,8 @@ pub(crate) fn atmosphere75(s:&crate::Session)->Vec<AmbientSource>{
         };
         let (w,h,pix)=p2_assets::texture_rgba(&tex,pal.as_deref())?;
         if w!=mip.width||h!=mip.height||pix.len()!=w as usize*h as usize{return None}
-        Some(unsafe{atm_sheet75(slot,pix.as_ptr().cast(),w,h)!=0})
+        let corona = i32::from(corona_slots & (1 << slot) != 0);
+        Some(unsafe{atm_sheet75(slot,pix.as_ptr().cast(),w,h,corona)!=0})
     })().unwrap_or(false);
     report_line!("ATM75 sheet={slot} path={path} ok={ok}");
     loaded+=usize::from(ok);

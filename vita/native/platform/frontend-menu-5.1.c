@@ -505,7 +505,7 @@ static void front_footer418(int warning,int selected){
     note75b(864,6,22,39,.5f,en91?muted91:selected91,"RU");
     note75b(897,7,19,12,.5f,muted91,"/");
     note75b(929,6,22,39,.5f,en91?selected91:muted91,"EN");
-    note75b(19,518,17,360,0,ink,"Postal 2 - Vita Port v0.1.3 public beta");
+    note75b(19,518,17,360,0,ink,"Postal 2 - Vita Port v0.2.0");
     note75b(941,518,17,245,1,ink,"port by pronitar");
     if(can_theme52(1)||can_theme52(2)){
         const char *name=theme414==1?"Apocalypse Weekend":theme414==2?"Paradise Lost":PORT91("Классика","Classic");
@@ -521,40 +521,189 @@ static void front_footer418(int warning,int selected){
 }
 
 
+
+enum { SPLASH_WIDTH010=512, SPLASH_HEIGHT010=384 };
+static const float warning_x010=120.f, warning_y010=2.f, warning_scale010=540.f/384.f;
+
+static uint32_t splash_le32_010(const unsigned char *p){
+    return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+}
+
+/* The launcher uses opaque RGB, including the Russian BGRX file with zero X. */
+static int decode_splash010(FILE *file,uint32_t *pixels){
+    unsigned char header[54],palette[1024],row[SPLASH_WIDTH010*4];
+    if(!pixels||fread(header,1,sizeof header,file)!=sizeof header
+       ||header[0]!='B'||header[1]!='M'||splash_le32_010(header+14)!=40
+       ||splash_le32_010(header+18)!=SPLASH_WIDTH010
+       ||splash_le32_010(header+30)!=0||header[26]!=1||header[27]!=0)return 0;
+    const uint32_t height=splash_le32_010(header+22);
+    if(height!=SPLASH_HEIGHT010 && height!=(uint32_t)-SPLASH_HEIGHT010)return 0;
+    const unsigned depth=header[28];
+    if(header[29]||(depth!=8&&depth!=32))return 0;
+    const unsigned colours=splash_le32_010(header+46);
+    const unsigned entries=depth==8?(colours?colours:256):0;
+    const uint32_t offset=splash_le32_010(header+10);
+    if(entries>256||offset<sizeof header+4u*entries||offset>4096)return 0;
+    if(entries&&fread(palette,4,entries,file)!=entries)return 0;
+    if(fseek(file,(long)offset,SEEK_SET)!=0)return 0;
+    const size_t stride=SPLASH_WIDTH010*(depth/8u);
+    for(unsigned y=0;y<SPLASH_HEIGHT010;y++){
+        if(fread(row,1,stride,file)!=stride)return 0;
+        const unsigned out_y=height==SPLASH_HEIGHT010?SPLASH_HEIGHT010-1-y:y;
+        uint32_t *out=pixels+out_y*SPLASH_WIDTH010;
+        for(unsigned x=0;x<SPLASH_WIDTH010;x++){
+            const unsigned char *bgr=row+4u*x;
+            if(depth==8){
+                if(row[x]>=entries)return 0;
+                bgr=palette+4u*row[x];
+            }
+            out[x]=0xff000000u|((uint32_t)bgr[0]<<16)|((uint32_t)bgr[1]<<8)|bgr[2];
+        }
+    }
+    return 1;
+}
+
+/* Identify the locale by visible pixels. The BMP encoding does not imply a language. */
+static int splash_locale010(const uint32_t *pixels){
+    uint32_t fingerprint=2166136261u;
+    for(unsigned i=0;i<SPLASH_WIDTH010*SPLASH_HEIGHT010;i++){
+        const uint32_t pixel=pixels[i];
+        fingerprint=(fingerprint^((pixel>>16)&255u))*16777619u;
+        fingerprint=(fingerprint^((pixel>>8)&255u))*16777619u;
+        fingerprint=(fingerprint^(pixel&255u))*16777619u;
+    }
+    if(fingerprint==0x456bdb6eu)return 1;
+    if(fingerprint==0x66bd5e70u)return 0;
+    return -1;
+}
+static const char *const warning_en010[]={
+    "This is a computer game and is meant solely for entertainment purposes.",
+    "This game contains content and materials not recommended for children and/or those seeking to enhance or establish political careers.",
+    "Running With Scissors believes violence and inappropriate actions belong in video games and not the real world, and insists that in no event should anyone attempt to recreate or mimic any of the actions, events or situations occurring in this game.",
+};
+static const char *const warning_ru010[]={
+    "Это всего лишь компьютерная игра, и предназначена она исключительно для развлечения.",
+    "Эта игра содержит материалы, которые не рекомендуются для детей и людей, стремящихся сделать политическую карьеру.",
+    "Running With Scissors верят, что жестокость и неадекватные действия принадлежат исключительно к миру компьютерных игр, и не имеют никакого отношения к миру реальному. Мы категорически против того, чтобы кто-либо пытался подражать персонажам этой игры или воспроизводить действия, события или ситуации, имеющие в ней место.",
+};
+
+static vita2d_texture *splash010;
+static int splash_language010=-1;
+static char splash_path010[320];
+
+static void close_splash010(void){
+    if(splash010){
+        vita2d_wait_rendering_done();
+        vita2d_free_texture(splash010);
+        splash010=NULL;
+    }
+    splash_language010=-1;
+    splash_path010[0]=0;
+}
+
+static void open_splash010(void){
+    char path[sizeof splash_path010];
+    const int n=snprintf(path,sizeof path,"%s/System/Postal2Splash.bmp",root500());
+    if(n<=0||(size_t)n>=sizeof path){close_splash010();return;}
+    const int language=!!english27;
+    if(language==splash_language010&&!strcmp(path,splash_path010))return;
+    close_splash010();
+    splash_language010=language;
+    memcpy(splash_path010,path,(size_t)n+1);
+    FILE *file=fopen(path,"rb");
+    if(!file)return;
+    vita2d_texture *texture=vita2d_create_empty_texture(SPLASH_WIDTH010,SPLASH_HEIGHT010);
+    if(texture){
+        uint32_t *pixels=vita2d_texture_get_datap(texture);
+        if(decode_splash010(file,pixels)&&splash_locale010(pixels)==language){
+            vita2d_texture_set_filters(texture,SCE_GXM_TEXTURE_FILTER_LINEAR,SCE_GXM_TEXTURE_FILTER_LINEAR);
+            splash010=texture;
+        }else vita2d_free_texture(texture);
+    }
+    fclose(file);
+}
+
+static void warning_text010(float x,float y,float size,float anchor,const char *s){
+    vita2d_texture *texture=fancy27?fancy27:font21;
+    const unsigned char *widths=fancy27?widths27:advances;
+    unsigned span=0;
+    for(const char *p=s;*p;)span+=widths[glyph(&p)];
+    x-=anchor*span*size/23.f;
+    drawtext27(texture,widths,x+1.5f,y+2.f,size,0xff121031u,s);
+    drawtext27(texture,widths,x-.55f,y-.55f,size,0xff7777c6u,s);
+    drawtext27(texture,widths,x,y,size,0xff4545f2u,s);
+}
+
+static unsigned warning_paragraph010(const char *text,float y,float size,int paint){
+    const unsigned char *widths=fancy27?widths27:advances;
+    const float limit=592.f*23.f/size;
+    char line[256];
+    size_t used=0;
+    unsigned span=0,lines=0;
+    while(*text){
+        const char *word=text;
+        unsigned word_span=0;
+        while(*text&&*text!=' ')word_span+=widths[glyph(&text)];
+        const size_t bytes=(size_t)(text-word);
+        while(*text==' ')text++;
+        if(used&&(span+widths[0]+word_span>limit||used+1+bytes>=sizeof line)){
+            line[used]=0;
+            if(paint)warning_text010(184.f,y+lines*size*1.22f,size,0.f,line);
+            lines++;
+            used=span=0;
+        }
+        if(!bytes||bytes>=sizeof line)continue;
+        if(used){line[used++]=' ';span+=widths[0];}
+        memcpy(line+used,word,bytes);
+        used+=bytes;
+        span+=word_span;
+    }
+    if(used){
+        line[used]=0;
+        if(paint)warning_text010(184.f,y+lines*size*1.22f,size,0.f,line);
+        lines++;
+    }
+    return lines;
+}
+
+static void warning_draw010(void){
+    const float width=SPLASH_WIDTH010*warning_scale010;
+    const float height=SPLASH_HEIGHT010*warning_scale010;
+    if(splash010){
+        vita2d_draw_texture_scale(splash010,warning_x010,warning_y010,warning_scale010,warning_scale010);
+        return;
+    }
+    const uint32_t edge=0xff252598u;
+    vita2d_draw_rectangle(warning_x010,warning_y010,width,3.f,edge);
+    vita2d_draw_rectangle(warning_x010,warning_y010+height-3.f,width,3.f,edge);
+    vita2d_draw_rectangle(warning_x010,warning_y010+3.f,3.f,height-6.f,edge);
+    vita2d_draw_rectangle(warning_x010+width-3.f,warning_y010+3.f,3.f,height-6.f,edge);
+    warning_text010(480.f,24.f,46.f,.5f,english27?"WARNING":"ВНИМАНИЕ");
+
+    float size=23.f;
+    for(;size>17.f;size-=1.f){
+        unsigned en_lines=0,ru_lines=0;
+        for(unsigned i=0;i<3;i++){
+            en_lines+=warning_paragraph010(warning_en010[i],0.f,size,0);
+            ru_lines+=warning_paragraph010(warning_ru010[i],0.f,size,0);
+        }
+        const unsigned lines=en_lines>ru_lines?en_lines:ru_lines;
+        if(lines*size*1.22f+32.f<=416.f)break;
+    }
+    const char *const *paragraphs=english27?warning_en010:warning_ru010;
+    float y=96.f;
+    for(unsigned i=0;i<3;i++)y+=warning_paragraph010(paragraphs[i],y,size,1)*size*1.22f+16.f;
+}
+
 static void front22(int warning,int selected){
+    if(warning)open_splash010();else close_splash010();
     if(!warning)menu_assets49();
     // PL submits more than 360k vertices. Finish the preceding scene before
     // resetting the common dynamic vertex pool for its sky, type and overlays.
     if(!warning&&theme414==2)vita2d_wait_rendering_done();
     begin(NULL,960,544,0xff000000);
     if(warning){
-        caption27(480,english27?53:10,52,768,.5f,0xff2420ff,L27("ВНИМАНИЕ","WARNING"),1);
-        const char *en[]={"This is a computer game intended for entertainment.","It contains adult language and violence.","It is not suitable for children.","","Keep the events of this game in the fictional world.","Do not imitate the characters or their actions in real life."};
-        const char *ru[]={
-                    "Это всего лишь компьютерная игра, и",
-                    "предназначена она исключительно для",
-                    "развлечения.","",
-                    "Эта игра содержит материалы, которые",
-                    "не рекомендуются для детей и людей,",
-                    "стремящихся сделать политическую карьеру.","",
-                    "Running With Scissors верят, что жестокость",
-                    "и неадекватные действия принадлежат",
-                    "исключительно к миру компьютерных игр, и не",
-                    "имеют никакого отношения к миру реальному.",
-                    "Мы категорически против того, чтобы",
-                    "кто-либо пытался подражать персонажам",
-                    "этой игры или воспроизводить действия,",
-                    "события или ситуации, имеющие в ней место."};
-        if(english27){
-            for(int i=0;i<6;i++)caption27(480,155+i*40,24,790,.5f,0xff3732ff,en[i],1);
-        }else{
-            int y=77;
-            for(unsigned i=0;i<sizeof ru/sizeof *ru;i++){
-                if(!ru[i][0]){y+=11;continue;}
-                caption27(168,y,24,645,0,0xff3732ff,ru[i],1);
-                y+=28;
-            }
-        }
+        warning_draw010();
     }else{
         front_back25();
         if(!fe22.opening){

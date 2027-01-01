@@ -29,7 +29,9 @@ extern void audio_channels48(int voices,int effects,int music);
 static int dialog48=100,effects48=100,music48=100;
 extern int audio_languages27(void);
 extern unsigned audio_map27(const char*);
-static int english27, voices27, languages27, reverse27, volume27=100, sensitivity27=100, toggle27, crouched27;
+/* The settings file keeps physical gain in hundredths, independent of the UI scale. */
+enum { LOOK_MIN020=25, LOOK_DEFAULT020=100, LOOK_MAX020=250 };
+static int english27, voices27, languages27, reverse27, volume27=100, sensitivity27=LOOK_DEFAULT020, toggle27, crouched27;
 static int sight27=1,style27=2,alpha27=90,shown27,intro27,level27=5,restore27,save27,brightness27=100;
 // 0 follows the installation. 1/2 select RU/EN for port-specific UI only.
 static int portLocale91; // override for this process only
@@ -152,12 +154,20 @@ static void load_plain93c(void){
     vita2d_texture_set_filters(plain93c,SCE_GXM_TEXTURE_FILTER_POINT,SCE_GXM_TEXTURE_FILTER_POINT);
     runtime_console_line("UI93C P2Fonts.Plain15");
 }
-static void inventory_hint93c(int row,const char *s){
-    // P2HUD.DrawInventory: section 0, icon 1. Position the right edge
-    // inside the transparent border of the 128x128 bloodsplat texture.
-    const float side=128.f*(544.f*4.f/3.f)/1024.f;
-    float right=960.f*.935f-side*.5f+side/7.f;
-    float y=floorf(544.f*(.270f+(row?-.010f:-.035f)));
+static void hud_down_key010b(float x,float y,float scale){
+    const uint32_t ink=0xff252525u;
+    const float side=19.f*scale;
+    const float cx=x+side*.5f;
+    vita2d_draw_rectangle(x,y,side,side,0xffd6d6d6u);
+    vita2d_draw_rectangle(x+scale,y+scale,side-2.f*scale,side-2.f*scale,0xfffefefeu);
+    vita2d_draw_rectangle(x+2.f*scale,y+2.f*scale,side-4.f*scale,side-4.f*scale,0xfff5f5f5u);
+    vita2d_draw_rectangle(cx-scale,y+5.f*scale,2.f*scale,6.f*scale,ink);
+    for(unsigned row=0;row<4;row++){
+        const float half=(4.f-row)*scale;
+        vita2d_draw_rectangle(cx-half,y+(10.f+row)*scale,2.f*half,scale,ink);
+    }
+}
+static int hud_hint_draw010b(float right,float y,const char *s,const char *button){
     vita2d_texture *tex=plain93c;
     const unsigned char *width=advances93c;
     float size=23.f; // drawtext27 divides by 23. Keep native pixel advances.
@@ -169,11 +179,44 @@ static void inventory_hint93c(int row,const char *s){
     }
     float span=0;
     for(const char *p=s;*p;)span+=width[glyph(&p)];
-    if(span<=0)return;
+    if(span<=0)return 0;
     size=fminf(size,(right-8.f)*23.f/span);
-    float x=floorf(right-span*size/23.f);
+    const float scale=size/23.f;
+    const float space=width[0]*scale;
+    const float reserve=4.f*space;
+    float key_scale=scale;
+    if(button){
+        if(!plain93c||tex!=plain93c)return 0;
+        // Keep the four-space text advance. Only the button may extend into
+        // the adjacent spaces, equally on both sides of the original center.
+        const char *before=button,*after=button+4;
+        while(before>s&&before[-1]==' ')before--;
+        while(*after==' ')after++;
+        const float side_spaces=fminf((float)(button-before),(float)(after-button-4));
+        const float available=reserve+2.f*side_spaces*space-2.f*scale;
+        key_scale=fminf(scale,available/19.f);
+        if(19.f*key_scale<11.f)return 0;
+    }
+    const float x=floorf(right-span*size/23.f);
     drawtext27(tex,width,x+1,y+1,size,0xb4191919u,s);
     drawtext27(tex,width,x,y,size,0xff0a0ab4u,s);
+    if(button){
+        unsigned prefix=0;
+        for(const char *p=s;p<button;)prefix+=width[glyph(&p)];
+        const float center=x+prefix*scale+reserve*.5f;
+        hud_down_key010b(roundf(center-9.5f*key_scale),y+2.f*scale,key_scale);
+    }
+    return 1;
+}
+static void hud_hint010b(float right,float y,const char *s){
+    (void)hud_hint_draw010b(right,y,s,NULL);
+}
+static void inventory_hint93c(int row,const char *s){
+    // P2HUD.DrawInventory: section 0, icon 1.
+    const float side=128.f*(544.f*4.f/3.f)/1024.f;
+    const float right=960.f*.935f-side*.5f+side/7.f;
+    const float y=floorf(544.f*(.270f+(row?-.010f:-.035f)));
+    hud_hint010b(right,y,s);
 }
 static int ui_init(void){
     FILE *f=fopen("app0:font21.bin","rb");
@@ -332,6 +375,8 @@ static int step_campaign51(int current,int dir,int count){
 #include "map-4.16.inc"
 static char comment68[12][144];
 static unsigned pending68map;
+static int map_music0111;
+void scene_map_music0111(void){map_music0111=1;}
 static uint64_t next68map,start68map;
 void scene_reveal68(int i,const char *path){
     if(i<0||i>=12)return;
@@ -381,9 +426,9 @@ enum Screen21 { WARNING21, MAIN21, PAUSE21, CONTROLS21, SETUP21, EXIT21, MAP21, 
     SAVES22, WRITE27, OVERWRITE27, PICK27, START27, VIDEO27, SOUND27, GAME27, INPUT27, PERF27, SIGHT27, RESET27, CONFIRM28, AWARDS211, CHEATS212, CHEAT_WARN212, EXTRA_WARN212, ERASE41, HOLIDAYS79 };
 static const char *why27;
 static int *const settings27[]={&english27,&voices27,&mode,&show_fps,&invert_y,&sound_on,&reverse27,&volume27,&sensitivity27,&toggle27,&sight27,&style27,&alpha27,&level27,&brightness27,&shown27,&autosave27,&pick_weapon27,&pick_item27,&empty_switch27,&show_timer41,&dialog48,&effects48,&music48,&no_holidays600,&subtitles63,&enabled65,&forced79,&legacyPortLocale91};
-static const int lower27[]={0,0,0,0,0,0,0,0,25,0,0,1,0,0,50,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-static const int upper27[]={1,1,3,1,1,1,1,100,200,1,1,17,100,15,150,1,1,1,1,1,1,100,100,100,1,1,1,63,2};
-static const int default27[]={0,0,3,0,0,1,0,100,100,0,1,2,90,5,100,1,1,0,0,1,0,100,100,100,0,0,0,0,0};
+static const int lower27[]={0,0,0,0,0,0,0,0,LOOK_MIN020,0,0,1,0,0,50,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const int upper27[]={1,1,3,1,1,1,1,100,LOOK_MAX020,1,1,17,100,15,150,1,1,1,1,1,1,100,100,100,1,1,1,63,2};
+static const int default27[]={0,0,3,0,0,1,0,100,LOOK_DEFAULT020,0,1,2,90,5,100,1,1,0,0,1,0,100,100,100,0,0,0,0,0};
 #define PREF27 "ux0:data/postal2-vita/settings48dev"
 #define OLD_PREF41 "ux0:data/postal2-vita/settings41dev"
 #define OLD_PREF29 "ux0:data/postal2-vita/settings29dev"
@@ -503,12 +548,29 @@ typedef struct { int status; unsigned char map[49]; } Slot511;
 static Slot511 slots511[22];
 extern void pc_labels511(const char *,int,unsigned char *,unsigned char *,unsigned char *);
 
-static unsigned stamp65[22];
+static int32_t stamp65[22];
 static char strings65[10][256];
 static unsigned char maps65[22][49];
 static int order65[22],special65;
-extern void pc_menu65(const char *,int,unsigned char *,unsigned *,char *,const unsigned char *);
+extern void pc_menu65(const char *,int,unsigned char *,int32_t *,char *,const unsigned char *);
 static const char *word65(int i,const char *fallback){return strings65[i][0]?strings65[i]:fallback;}
+static void sort_slots0112b(int start,int end){
+    // Shell.MenuLoadSave.HorrorSortSlots, with bSortSlotsAscending=false.
+    // The moving index advances even when an entry was moved out of its way.
+    for(int from=start;from<end;from++){
+        int slot=order65[from],to=start;
+        for(;to<end;to++){
+            if(from!=to&&stamp65[slot]>=stamp65[order65[to]])break;
+        }
+        if(from<to)to--;
+        if(to<from){
+            memmove(&order65[to+1],&order65[to],(from-to)*sizeof order65[0]);
+        }else if(to>from){
+            memmove(&order65[from],&order65[from+1],(to-from)*sizeof order65[0]);
+        }
+        order65[to]=slot;
+    }
+}
 static void scan511(void){
     pc_labels511(root500(),campaign27==3,&captions511[0][0],days511,&dates517[0][0]);
     for(int n=0;n<22;n++){
@@ -518,26 +580,24 @@ static void scan511(void){
         memcpy(maps65[n],s->map,49);
     }
     pc_menu65(root500(),campaign27==3,&captions511[0][0],stamp65,&strings65[0][0],&maps65[0][0]);
-    // The retail order groups special saves separately. Keep the actual file
-    // number, including when a selection opens a confirmation dialog.
-    const int first[]={20,21,19};
+    order65[0]=20;
+    order65[1]=21;
+    order65[2]=19;
+    for(int i=0;i<19;i++)order65[i+3]=i;
+    sort_slots0112b(0,3);
+    sort_slots0112b(3,22);
+
+    // Special rows are filtered after sorting. Manual rows keep their metadata
+    // order even when their save file is missing.
     special65=0;
     for(int i=0;i<3;i++){
-        int n=first[i];if(slots511[n].status&&(n!=21||autosave27))order65[special65++]=n;
+        int slot=order65[i];
+        if(slots511[slot].status&&(slot!=21||autosave27))order65[special65++]=slot;
     }
-    for(int i=0;i<19;i++){
-        if(slots511[i].status<=0)stamp65[i]=0;
-        order65[i+special65]=i;
-    }
-    for(int i=1;i<special65+19;i++){
-        int j=i,t=order65[i],lo=i<special65?0:special65;
-        while(j>lo&&((slots511[order65[j-1]].status<=0&&slots511[t].status>0)||(slots511[order65[j-1]].status>0&&slots511[t].status>0&&stamp65[order65[j-1]]<stamp65[t]))){
-            order65[j]=order65[j-1];j--;
-        }
-        order65[j]=t;
-    }
+    memmove(&order65[special65],&order65[3],19*sizeof order65[0]);
 }
 static int number511(int row,int writing){
+    if(row<0)return -1;
     int i=row+(writing?special65:0);
     return i>=0&&i<19+special65?order65[i]:-1;
 }
@@ -606,7 +666,7 @@ static int list511(int live,int sel,int writing,int paint){
         if(row==total){menu_text418(480,y,18,742,.5f,sel==row?MENU_TEXT_SELECTED:MENU_TEXT_ACTION,L27("Назад","Back"));continue;}
         int n=number511(row-filter,writing);
         Slot511 *s=&slots511[n];
-        const char *label=n>=19?word65(n-16,n==21?"<Auto>":n==20?"<Quick>":"<Checkpoint>"):"";
+        const char *label=n>=19?word65(n-16,n==21?"<Auto Save>":n==20?"<Easy Save>":"<Checkpoint>"):"";
         char fallback[224];
         const char *value=s->status?L27("Ошибка чтения","Unreadable"):word65(2,L27("<пусто>","<empty>"));
         if(s->status>0){
@@ -617,7 +677,7 @@ static int list511(int live,int sel,int writing,int paint){
             }
         }
         char title[352];
-        snprintf(title,sizeof title,"%s%s%s",label,label[0]?" ":"",value+(*value=='*'));
+        snprintf(title,sizeof title,"%s%s%s",label,label[0]?" ":"",value);
         const char *date=(const char*)dates517[n];
         if(s->status>0&&value[0]=='*'){
             role=sel==row?SLOT_CHEAT_FOCUS66:SLOT_CHEAT66;
@@ -628,7 +688,14 @@ static int list511(int live,int sel,int writing,int paint){
     }
     if(why27)menu_notice47(y,890,why27,1);
     else if(filter&&!sel)menu_hint47(y,890,L27("Влево и вправо — выбор папки игры или дополнения.","Left and Right select the game or expansion folder."));
-    else caption27(480,y+3,15,890,.5f,0xffbbbbbb,cheat65&&strings65[8][0]?strings65[8]:word65(writing?6:7,writing?L27("Выберите место для сохранения.","Save the game here."):L27("Выберите сохранение для загрузки.","Load the saved game.")),0);
+    else {
+        const char *help=word65(writing?6:7,writing
+            ?L27("Выберите место для сохранения.","Save game to this slot.")
+            :L27("Выберите сохранение для загрузки.","Load game from this slot."));
+        if(cheat65)help=word65(8,english27
+            ?"WARNING: Unlocking achievements has been disabled for this save.":help);
+        caption27(480,y+3,15,890,.5f,0xffbbbbbb,help,0);
+    }
     finish21(1);return total+1;
 }
 
@@ -991,7 +1058,13 @@ static int run_menu419(int first,int live){
     if(live)audio_pause(1);
     vita2d_wait_rendering_done();
     if(first==PAPER22){read_paper22(game.day);if(sound_on&&volume27)audio_paper34();}
-    if(first==MAP21){extern void audio_map_begin415(void);ui_read_map(game.day);audio_map_begin415();}
+    if(first==MAP21){
+        extern void audio_map_begin415(void);
+        const int ready=ui_read_map(game.day);
+        if(ready&&map_music0111&&sound_on&&volume27)audio_music34(1);
+        map_music0111=0;
+        audio_map_begin415();
+    }
     sceCtrlPeekBufferPositive(0,&pad,1);
     uint32_t was=pad.buttons;
     why27=NULL;
@@ -1383,7 +1456,7 @@ static int run_menu419(int first,int live){
         if(sceCtrlPeekBufferPositive(0,&pad,1)<=0||!(pad.buttons&(SCE_CTRL_CROSS|SCE_CTRL_CIRCLE|SCE_CTRL_SELECT|SCE_CTRL_START|SCE_CTRL_SQUARE)))break;
         sceDisplayWaitVblankStart();
     }
-    if(first==MAP21)reset_map68();
+    if(first==MAP21){reset_map68();audio_music34(0);}
     if(first==PAPER22||first==MAP21)audio_map_stop27();
     release_guide28();store27();button_state21=pad.buttons;
     if(!live)audio_theme414(-1);

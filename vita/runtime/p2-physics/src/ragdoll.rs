@@ -70,6 +70,11 @@ pub(crate) struct Cone {
     parent_frame: Rotation,
     child_frame: Rotation,
     half_angles: [f32; 2],
+    inner_cos: f32,
+}
+
+fn inner_cone_cos([about_y, about_z]: [f32; 2]) -> f32 {
+    (0.5 * about_y.min(about_z).min(std::f32::consts::PI)).cos()
 }
 
 fn swing_excess(d: Vector, [about_y, about_z]: [f32; 2]) -> Option<(f32, Vector)> {
@@ -137,17 +142,20 @@ pub fn shapes_inertia(shapes: &[Shape], mass: f32) -> Option<p2_math::Vector> {
 
 impl World {
     pub(crate) fn hold_cones(&mut self, dt: f32) {
-        let (bodies, dormant) = (&mut self.bodies, &self.dormant);
-        self.cones.retain(|cone| bodies.contains(cone.parent) && bodies.contains(cone.child));
-        let mut impulses = Vec::new();
-        for cone in &self.cones {
-            let (Some(parent), Some(child)) = (bodies.get(cone.parent), bodies.get(cone.child)) else { continue };
+        let (bodies, dormant, impulses) = (&mut self.bodies, &self.dormant, &mut self.cone_impulses);
+        self.cones.retain(|cone| {
+            let (Some(parent), Some(child)) = (bodies.get(cone.parent), bodies.get(cone.child)) else { return false };
             if (parent.is_sleeping() && child.is_sleeping()) || dormant.contains(&cone.child) {
-                continue;
+                return true;
             }
             let frame = *parent.rotation() * cone.parent_frame;
             let twist_axis = frame.inverse() * (*child.rotation() * cone.child_frame) * Vector::X;
-            let Some((excess, axis)) = swing_excess(twist_axis, cone.half_angles) else { continue };
+            // Half the smaller limit lies strictly inside the ellipse.
+            // Keep the original float calculation anywhere near the limit.
+            if twist_axis.x > cone.inner_cos {
+                return true;
+            }
+            let Some((excess, axis)) = swing_excess(twist_axis, cone.half_angles) else { return true };
             let axis = frame * axis;
             let inverse_inertia = |body: &RigidBody| axis.dot(body.mass_properties().effective_world_inv_inertia * axis);
             let resistance = inverse_inertia(parent) + inverse_inertia(child);
@@ -156,8 +164,9 @@ impl World {
             if speed > wanted && resistance > 0.0 {
                 impulses.push((cone.parent, cone.child, axis * ((wanted - speed) / resistance)));
             }
-        }
-        for (parent, child, impulse) in impulses {
+            true
+        });
+        for (parent, child, impulse) in impulses.drain(..) {
             if let Some(body) = bodies.get_mut(child) {
                 body.apply_torque_impulse(impulse, false);
             }
@@ -185,6 +194,8 @@ impl World {
                 }
             }
         }
+        let index = self.ragdolls.len();
+        self.ragdoll_index.extend(bodies.iter().map(|id| (id.0, index)));
         self.ragdolls.push(Resting { parts: bodies.iter().map(|id| id.0).collect(), marks: Vec::new(), steps: 0 });
         bodies
     }
@@ -230,14 +241,14 @@ impl World {
     }
 
     pub(crate) fn is_ragdoll_part(&self, handle: RigidBodyHandle) -> bool {
-        self.ragdolls.iter().any(|ragdoll| ragdoll.parts.contains(&handle))
+        self.ragdoll_index.contains_key(&handle)
     }
 
-    pub(crate) fn dormant_pile(&self, handle: RigidBodyHandle) -> Vec<RigidBodyHandle> {
-        let is_dormant = |ragdoll: &Resting| ragdoll.parts.iter().any(|part| self.dormant.contains(part));
-        let Some(first) = self.ragdolls.iter().position(|ragdoll| ragdoll.parts.contains(&handle)).filter(|_| self.ragdolls.iter().any(is_dormant)) else {
+    pub(crate) fn dormant_pile(&self, first: usize) -> Vec<RigidBodyHandle> {
+        if !self.dormant.iter().any(|part| self.ragdoll_index.contains_key(part)) {
             return Vec::new();
-        };
+        }
+        let is_dormant = |ragdoll: &Resting| ragdoll.parts.iter().any(|part| self.dormant.contains(part));
         let part_boxes = |ragdoll: &Resting| {
             let colliders = ragdoll.parts.iter().filter_map(|&part| self.bodies.get(part)).flat_map(|body| body.colliders().iter());
             colliders.filter_map(|&c| self.colliders.get(c)).map(Collider::compute_aabb).reduce(|a, b| a.merged(&b))
@@ -297,7 +308,14 @@ impl World {
         if let JointLimit::Cone { swing: Some(half_angles), .. } = joint.limit
             && half_angles.iter().all(|&a| a > 0.0)
         {
-            self.cones.push(Cone { parent: parent.0, child: child.0, parent_frame: parent_frame.rotation, child_frame: child_frame.rotation, half_angles });
+            self.cones.push(Cone {
+                parent: parent.0,
+                child: child.0,
+                parent_frame: parent_frame.rotation,
+                child_frame: child_frame.rotation,
+                half_angles,
+                inner_cos: inner_cone_cos(half_angles),
+            });
         }
         let limits = match joint.limit {
             JointLimit::Hinge(None) | JointLimit::Cone { swing: None, twist: None } => None,
@@ -340,7 +358,15 @@ impl World {
     pub fn remove_ragdoll(&mut self, bodies: &[BodyId]) {
         let removed: FxHashSet<RigidBodyHandle> = bodies.iter().map(|id| id.0).collect();
         self.hooks.disabled.retain(|(a, b)| !removed.contains(a) && !removed.contains(b));
+        let previous_count = self.ragdolls.len();
         self.ragdolls.retain(|ragdoll| !ragdoll.parts.iter().any(|part| removed.contains(part)));
+        if self.ragdolls.len() != previous_count {
+            // Retain order for pile traversal and the order of wake-ups.
+            self.ragdoll_index.clear();
+            for (index, ragdoll) in self.ragdolls.iter().enumerate() {
+                self.ragdoll_index.extend(ragdoll.parts.iter().map(|&part| (part, index)));
+            }
+        }
         for &id in bodies {
             self.take_out_body(id);
         }
@@ -351,8 +377,9 @@ impl World {
     }
 
     pub fn wake_ragdoll(&mut self, bodies: &[BodyId]) {
+        let mut checked_pile = None;
         for &id in bodies {
-            self.wake(id);
+            self.wake_part(id, &mut checked_pile);
         }
     }
 
@@ -377,6 +404,51 @@ fn axes_rotation(primary: Vector, orthogonal: Vector) -> Rotation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inner_cone_can_skip_the_original_swing_test() {
+        for limits in [[0.000001, 0.7], [0.002, 0.01], [0.2, 1.4], [1.4, 0.2], [0.7, 0.7], [4.0, 5.0]] {
+            let inner = inner_cone_cos(limits);
+            for i in 0..=1024 {
+                let angle = i as f32 * std::f32::consts::PI / 1024.0;
+                let (side, x) = angle.sin_cos();
+                for j in 0..16 {
+                    let azimuth = j as f32 * std::f32::consts::TAU / 16.0;
+                    let (y, z) = azimuth.sin_cos();
+                    let dir = Vector::new(x, y * side, z * side);
+                    if dir.x > inner {
+                        assert!(swing_excess(dir, limits).is_none(), "{dir:?} {limits:?}");
+                    }
+                }
+            }
+            for x in [inner.next_down(), inner, inner.next_up()] {
+                let side = (1.0 - x * x).max(0.0).sqrt();
+                for dir in [Vector::new(x, side, 0.0), Vector::new(x, 0.0, side)] {
+                    if dir.x > inner {
+                        assert!(swing_excess(dir, limits).is_none(), "{dir:?} {limits:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removing_one_ragdoll_keeps_later_parts_indexed_and_wakeable() {
+        let mut world = World::new(p2_math::Vector::ZERO);
+        let params = chain(20.0, JointLimit::Hinge(None), p2_math::Vector::ZERO);
+        let first = world.add_ragdoll(&params);
+        let second = world.add_ragdoll(&params);
+        world.sleep(second[1]);
+        world.remove_ragdoll(&first);
+        assert!(first.iter().all(|id| !world.is_ragdoll_part(id.0)));
+        assert!(second.iter().all(|id| world.is_ragdoll_part(id.0)));
+        world.wake(second[0]);
+        assert!(!world.is_sleeping(second[1]));
+        let replacement = world.add_ragdoll(&params);
+        world.remove_ragdoll(&second[..1]);
+        assert!(second.iter().all(|id| !world.is_ragdoll_part(id.0)));
+        assert!(replacement.iter().all(|id| world.is_ragdoll_part(id.0)));
+    }
 
     #[test]
     fn inertia_from_shapes_is_the_shapes_at_the_parts_mass() {

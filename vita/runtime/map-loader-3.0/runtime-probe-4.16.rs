@@ -67,6 +67,7 @@ const fn error_severity010(fmt:&str)->u8 {
 
 #[cfg(target_os="vita")]
 #[path="utx-reader-4.22.rs"] mod materials421;
+#[path="light-chroma-0.1.6.rs"] mod light_chroma016;
 #[path="emitter-reader-4.22.rs"] mod emitter421;
 #[path="retail-paths-4.22.rs"] mod retail422;
 #[path="preload-4.22.rs"] mod pre49;
@@ -789,6 +790,7 @@ impl CombatWarm70 {
     }
 }
 struct Session {
+    use_labels020: Option<(String, p2_package::Ini)>,
     warm70:CombatWarm70,
     wet62:std::cell::RefCell<wet62::Water>,
     twp600:bool,
@@ -973,6 +975,8 @@ impl Session {
             if let Some(line)=groups66(&mut self.vm,self.player,true){
                 report_line!("MAP66 ShowHaters comment={line} destination={prior:?}");
                 audio::map_line48(&line);
+                #[cfg(not(target_os="vita"))]
+                audio::audio_map_begin415();
                 self.screen_event=2;
                 return Ok(())
             }
@@ -1021,12 +1025,29 @@ impl Session {
             }
             audio::writing71(&mut self.vm,screen,writing71);
         }
-        if kind==2 && let Some(path)=events41::completed_line48(&self.vm,screen) {
-            audio::map_line48(&path);
-            // scene_input skips MAP21 for AW and weekend days.
-            if self.campaign==1 || self.loading_day().is_some_and(|d|d>5) {
-                audio::audio_map_begin415();
+        if kind==2 {
+            let native_map = self.campaign!=1 && !self.loading_day().is_some_and(|d| d>5);
+            if native_map && !self.startup_map28
+                && matches!(self.vm.store.get(screen,"Song"), Some(Value::Str(song))
+                    if song.eq_ignore_ascii_case("map_muzak.ogg"))
+            {
+                #[cfg(target_os="vita")]
+                unsafe {
+                    unsafe extern "C" { fn scene_map_music0111(); }
+                    scene_map_music0111();
+                }
             }
+            if let Some(path) = events41::completed_line48(&self.vm, screen) {
+                audio::map_line48(&path);
+            }
+            if let Some(path) = events41::home_line0111(&mut self.vm, screen) {
+                audio::map_line48(&path);
+            }
+            // scene_input skips MAP21 for AW and weekend days.
+            #[cfg(target_os="vita")]
+            if !native_map { audio::audio_map_begin415(); }
+            #[cfg(not(target_os="vita"))]
+            audio::audio_map_begin415();
         }
         if kind==3 {stats212::capture(&mut self.vm,self.player,false);}
         let shutdown=self.vm.intern("Shutdown");
@@ -1183,7 +1204,7 @@ impl Session {
         if self.startup_map28 && self.vm.store.name(self.vm.state_name(self.player))=="PlayerWalking" {
             self.startup_map28=false;
         }
-        let Some(text)=self.take_travel() else {return Ok(None)};
+        let Some(text)=self.take_travel(before) else {return Ok(None)};
         if let Some(n)=TravelUrl::parse(&text).options.iter().find_map(|s|s.split_once('=').filter(|(k,_)|k.eq_ignore_ascii_case("load")).and_then(|(_,v)|v.parse::<i32>().ok())).filter(|v|(0..=21).contains(v)){
             self.reload46=Some(100+n);return Ok(None)
         }
@@ -1300,14 +1321,17 @@ impl Session {
         #[cfg(target_os = "vita")]
         unsafe {scene::scene_day219(day);}
     }
-    fn take_travel(&mut self) -> Option<String> {
-        if self.post_load_frames==1 {audio::resume68(&self.vm);}
+    fn take_travel(&mut self, rendered_view: Camera) -> Option<String> {
+        if self.post_load_frames==1 {audio::resume68(&mut self.vm);}
         let (camera,chant)=if self.map=="rwsblock" {
             self.rws415.update(&mut self.vm,self.pawn,self.player)
         }else{(None,None)};
-        let cine=self.vm.cinematics().is_some()||self.vm.store.flag_of(self.player,"bCinematicMode");
-        let view=if cine{self.vm.store.object_of(self.player,p2_vm::Prop::ViewTarget)}else{None};
-        audio::drain(&mut self.vm, self.pawn,self.map=="intro",self.post_load_frames>0,camera,chant,view,cine,&mut self.ambience68);
+        // The player can remain interpolating between chained SceneManagers.
+        let cinematic = self.vm.scene76.is_some()
+            || self.vm.matinee_handoff96(self.player)
+            || self.vm.cinematics().is_some()
+            || self.vm.store.flag_of(self.player,"bCinematicMode");
+        audio::drain(&mut self.vm, self.pawn,self.map=="intro",self.post_load_frames>0,camera,chant,rendered_view,cinematic,&mut self.ambience68);
         let wet=self.wet62.get_mut();
         self.vm
             .take_commands(|_| true)
@@ -1836,7 +1860,7 @@ fn run_session46(game:&Path, loaded:&mut Option<(usize,usize)>,slot:i32,reload:&
     let system=dir.join("System");
     report_line!("TIMING49 audio_us={}",sound49.elapsed().as_micros());
     let (mut loader,warmed83)=pre49::consume83(game,&dir,pl)?;
-    for &library in pre49::motion51(&loader) {
+    for library in pre49::motion51(&loader) {
         let id=loader.load(library)?;
         report_line!("Motion library {library}: {} exports",loader.package(id).package.exports.len());
     }
@@ -1897,6 +1921,7 @@ fn run_session46(game:&Path, loaded:&mut Option<(usize,usize)>,slot:i32,reload:&
     let mut vm=Vm::new(ResidentLoader(Arc::new(loader)));
     #[cfg(target_os="vita")]
     {vm.save_room78=Some(pre49::room);
+     vm.autosave_allowed014=Some(||unsafe{scene::scene_settings27(4)&1!=0});
      vm.autosave65=Some(|label,queued|{
         unsafe extern "C"{fn scene_autosave65(text:*const std::ffi::c_char,queued:i32);}
         unsafe{scene_autosave65(label.as_ptr(),queued as i32);}
@@ -2012,6 +2037,7 @@ fn run_session46(game:&Path, loaded:&mut Option<(usize,usize)>,slot:i32,reload:&
     let actual600=info_state28(&vm).ok().is_some_and(|(info,_)|vm.store.is_a(info,"TWPGameInfo"));
     if twp600 && !actual600{return Err("PLGame.TWPGameInfo did not initialize".into())}
     let mut session=Session {
+        use_labels020: None,
         warm70:Default::default(),
         twp600:actual600,
         departed518:false,
@@ -2138,7 +2164,7 @@ mod scene {
         pub fn scene_retry42(map:*const c_char,recovery:i32,status:i32)->i32;
         pub fn scene_depart42();
         pub fn vend_set410(panel:*const super::vending410::Panel);
-        pub fn scene_input(axes: *mut f32) -> u32;
+        pub fn scene_input(axes: *mut f32, touching_use: i32) -> u32;
         pub fn scene_draw(x: f32, y: f32, z: f32, yaw: f32, pitch: f32);
     }
 }
@@ -2155,6 +2181,34 @@ fn finalize_lamps77(s:&Session){
         fn lamp_data77(n:*mut u32)->*const f32;
         fn restrict_lamps77(m:*const u64,n:u32,game:*const c_void,zone:unsafe extern "C" fn(*const c_void,f32,f32,f32)->u32);
     }
+    struct AmbientContext<'a> {
+        session: &'a Session,
+        palette: [std::cell::Cell<Option<u32>>;256],
+    }
+    unsafe extern "C" fn ambient(ctx:*const c_void,x:f32,y:f32,z:f32)->u32 {
+        let context=unsafe{&*(ctx as *const AmbientContext<'_>)};
+        let vm=&context.session.vm;
+        let point=[x,y,z].into();
+        let slot=&context.palette[usize::from(vm.zone_number(point))];
+        if let Some(color)=slot.get(){return color}
+        let st=&vm.store;
+        let Some(zone)=vm.zone_at(point) else{slot.set(Some(0));return 0};
+        let brightness=st.byte_of(zone,"AmbientBrightness");
+        if brightness==0 {slot.set(Some(0));return 0}
+        let hue=st.byte_of(zone,"AmbientHue");
+        let saturation=st.byte_of(zone,"AmbientSaturation");
+        let weight=(brightness as f32 * 1.4 / 255.).sqrt().min(1.);
+        let rgb=crate::light_chroma016::light_chroma(hue,saturation)
+            .map(|c|(255.*(1.-weight*(1.-c))).round() as u8);
+        let color=u32::from_le_bytes([rgb[0],rgb[1],rgb[2],255]);
+        slot.set(Some(color));
+        color
+    }
+    unsafe extern "C" {
+        fn scene_ambient0112(game:*const c_void,ambient:unsafe extern "C" fn(*const c_void,f32,f32,f32)->u32);
+    }
+    let context=AmbientContext{session:s,palette:std::array::from_fn(|_|std::cell::Cell::new(None))};
+    unsafe{scene_ambient0112((&context as *const AmbientContext).cast(),ambient);}
     let started=std::time::Instant::now();
     let mut count=0;
     // The main thread owns the scene. The native pass never retains this borrow.
@@ -2276,7 +2330,8 @@ fn play(session: &mut Session, mut view: Camera) -> RunResult<()> {
                 report_line!("SHOT96 frame={frame} end context={ctx96}");
             }
         }
-        let input = unsafe { scene::scene_input(pad54.as_mut_ptr()) };
+        let touching_use = i32::from(extras41::touching_use020(session, false).is_some());
+        let input = unsafe { scene::scene_input(pad54.as_mut_ptr(), touching_use) };
         let modal=input&0x80000000!=0;
         let buttons=if modal {0}else{input};
         if press96!=(buttons & 8388608 != 0){
@@ -2612,10 +2667,10 @@ fn trigger_travel(
         session
             .vm
             .event(actor, "Touch", [Value::Object(Some(session.pawn))])?;
-        if let Some(url) = session.take_travel() {
+        let view = session.camera()?;
+        if let Some(url) = session.take_travel(view) {
             return Ok(url);
         }
-        let view = session.camera()?;
         if let Some(url) = session.step(view, 0, view.yaw, view.pitch)? {
             return Ok(url);
         }
@@ -3047,7 +3102,7 @@ fn main() {
 fn run_vita37() {
     if !vita_console::open(){vita_console::wait();return;}
     // The warning scan may still select another complete data root.
-    report_line!("Postal 2 - Vita Edition - ver. 0.1.3 public beta");
+    report_line!("Postal 2 - Vita Edition - ver. 0.2.0 public beta");
     std::panic::set_hook(Box::new(|info| {
         report_line!("PANIC: {info}");
         vita_console::wait();
@@ -3116,7 +3171,12 @@ fn native511(s:&mut Session,n:i32)->RunResult<()>{
     let (info,_)=info_state28(&s.vm)?;
     let f=s.vm.find_object_function(info,"SaveGame")?.ok_or("missing SaveGame")?;
     let class=s.vm.store.object(info).class.ok_or("no GameInfo class")?;
-    let result=s.vm.call(&f,Some(info),class,[Value::Int(n),Value::Bool(false)])?;
+    let args=[Value::Int(n),Value::Bool(false)];
+    let result=if n==21 {
+        s.vm.with_manual_autosave014(|vm|vm.call(&f,Some(info),class,args))
+    }else{
+        s.vm.call(&f,Some(info),class,args)
+    }?;
     report_line!("USA511 SaveGame {n} result={result:?}");
     if result!=Some(Value::Bool(true)){return Err("GameInfo.SaveGame failed".into())}
     Ok(())

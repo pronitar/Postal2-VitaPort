@@ -11,6 +11,8 @@ use std::{
 const TEXTURE_SIDE: u32 = 64;
 const TEXTURE_BYTES: usize = TEXTURE_SIDE as usize * TEXTURE_SIDE as usize * 4;
 const MAX_TEXTURES: usize = 112;
+// Match WORLD_SECTIONS020 in platform/realboard-8.2.c (the Vita reader).
+const MAX_SECTIONS020: usize = 640;
 #[derive(Clone, Copy)]
 struct Material {
     id: u32,
@@ -460,7 +462,7 @@ fn raw514(root: &Path, pl: bool, level: &str) -> Result<Vec<u8>, Error> {
         verts.len() / 20,
         atlas.pixels.len() / TEXTURE_BYTES,
     ];
-    if counts[0] > 512 || counts[1] > 150000 || counts[2] > MAX_TEXTURES {
+    if counts[0] > MAX_SECTIONS020 || counts[1] > 150000 || counts[2] > MAX_TEXTURES {
         return Err(format!("World bounds exceeded: {level} {counts:?}").into());
     }
 
@@ -521,8 +523,12 @@ pub unsafe extern "C" fn world500_read(
     ) else {
         return 0;
     };
-    let Ok(data) = convert(Path::new(root), pl != 0, level) else {
-        return 0;
+    let data = match convert(Path::new(root), pl != 0, level) {
+        Ok(data) => data,
+        Err(error) => {
+            report_line!("WARNING original dynamic world {level}: {error}");
+            return 0;
+        }
     };
     consume(data.as_ptr(), data.len())
 }

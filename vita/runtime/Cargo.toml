@@ -20,6 +20,7 @@ p2-vm = { path = "p2-vm" }
 vita-console = []
 
 [patch.crates-io]
+rapier3d = { path = "rapier3d-0.36.1" }
 memmap2 = { path = "../vendor/memmap2" }
 
 [profile.release.package.p2-vm]
@@ -27,7 +28,3 @@ codegen-units = 1
 
 [profile.release.package.postal2-vita-runtime-probe]
 codegen-units = 1
-
-[workspace]
-resolver = "3"
-exclude = ["map-loader-3.0/crates/p2-assets", "map-loader-3.0/crates/p2-collision", "map-loader-3.0/crates/p2-math", "map-loader-3.0/crates/p2-package", "map-loader-3.0/crates/p2-script"]

@@ -290,7 +290,38 @@ impl ObjectStore {
         true
     }
 
+    #[inline]
     pub fn set(&mut self, object: ObjectId, property: impl PropertyName, value: Value) -> bool {
+        if let Some(key)=property.prop() {
+            use memory::Shape;
+            let bits=match &value {
+                Value::Float(x)=>Some((Shape::Float,x.to_bits())),
+                Value::Bool(x)=>Some((Shape::Bool,u32::from(*x))),
+                Value::Int(x)=>Some((Shape::Int,*x as u32)),
+                Value::Byte(x)=>Some((Shape::Byte,u32::from(*x))),
+                Value::Name(x)=>Some((Shape::Name,x.0)),
+                Value::Object(x) if *x!=Some(ObjectId(u32::MAX))=>Some((Shape::Object,memory::object_word(*x))),
+                _=>None,
+            };
+            if let Some((shape,bits))=bits && self.scalar020(object,key,shape,bits) {return true;}
+        }
+        self.set_general020(object,property,value)
+    }
+
+    fn scalar020(&mut self, id:ObjectId, key:Prop, expected:memory::Shape, bits:u32)->bool {
+        self.check_drawn_read(key);
+        let Some(class)=self.object(id).class else{return false};
+        let Some((word,shape))=key.word_in(self,class) else{return false};
+        if shape!=expected {return false;}
+        let span=Span{word,heap:0,words:1,heaps:0};
+        let drawn=self.class(class).resolved.drawn(span);
+        let obj=&mut self.objects[id.0 as usize];
+        let stamp=if drawn && obj.mem().words.get(word as usize)!=Some(&bits){Stamp::Drawn}else{Stamp::Written};
+        if let Some(v)=obj.mem_mut(self.stamp,stamp).words.get_mut(word as usize) {*v=bits;}
+        true
+    }
+
+    fn set_general020(&mut self, object: ObjectId, property: impl PropertyName, value: Value) -> bool {
         let Some(field) = self.field(object, property) else { return false };
         self.write_span(object, Span::of(&field), Stamp::Drawn, |memory, mem| memory.write_field(&field, mem, value));
         true
@@ -439,13 +470,11 @@ impl ObjectStore {
     }
 
     pub(crate) fn class_has_name(&self, class: ClassId, name: NameId) -> bool {
-        let mut current = Some(class);
-        while let Some(class) = current {
+        let lineage = &self.class(class).ancestry020[..];
+        if !self.count_work { return lineage.contains(&name); }
+        for &id in lineage {
             self.count(profiling::Work::ClassTestStep);
-            if self.class(class).name == name {
-                return true;
-            }
-            current = self.class(class).super_class;
+            if id == name { return true; }
         }
         false
     }
@@ -455,13 +484,10 @@ impl ObjectStore {
         if class_name.eq_ignore_ascii_case("Actor") {
             return self.class(class).is_actor();
         }
-        let mut current = Some(class);
-        while let Some(class) = current {
+        let lineage = &self.class(class).ancestry020[..];
+        for &id in lineage {
             self.count(profiling::Work::ClassTestStep);
-            if self.name(self.class(class).name).eq_ignore_ascii_case(class_name) {
-                return true;
-            }
-            current = self.class(class).super_class;
+            if self.name(id).eq_ignore_ascii_case(class_name) { return true; }
         }
         false
     }
@@ -486,6 +512,27 @@ pub(crate) mod tests {
     use p2_test_package::{PackageBuilder, PropertyType};
 
     use crate::{ObjectId, Prop, Value, Vm};
+
+    #[test]
+    fn exact_ancestry_matches_links020() {
+        let mut package=PackageBuilder::new("Chain020");
+        let mut base=None;
+        for i in 0..21 { base=Some(package.class(&format!("Kind{i}"),base)); }
+        let dir=package.write_to_temp("classes020").unwrap();
+        let mut loader=Loader::new(&dir, &["*.u".into()]).unwrap();
+        loader.load_scripts().unwrap();
+        let mut vm=Vm::new(Arc::new(loader));
+        let leaf=vm.find_class("Chain020","Kind20").unwrap();
+        for profiled in [true,false] {
+            vm.store.count_work=profiled;
+            for i in 0..23 {
+                let name=vm.intern(&format!("Kind{i}"));
+                assert_eq!(vm.store.class_has_name(leaf,name),i<=20);
+                assert_eq!(vm.store.class_is_named(leaf,&format!("kINd{i}")),i<=20);
+            }
+            assert!(!vm.store.class_has_name(leaf,crate::NameId::NONE));
+        }
+    }
 
     pub(crate) fn actor_vm(dir: &str) -> (Vm<Arc<Loader>>, ObjectId) {
         let mut package = PackageBuilder::new("Fixture");
@@ -622,14 +669,46 @@ const OBJECT_PAGE600:usize=16;
 // One membership bit and one work bit per slot. Sleeping objects require no
 // reads of their pages. Only gameplay uses this index, not the save worker.
 #[derive(Default)]
-pub(crate) struct KarmaIndex92(Vec<[u32;2]>);
+pub(crate) struct KarmaIndex92(Vec<[u32;4]>, Vec<ObjectId>, bool);
 impl KarmaIndex92 {
-    pub(crate) fn reset(&mut self){ self.0.clear(); }
+    // All VM writes, including alias and unstamped writes, pass through wake.
+    // The two extra bits per ID share the existing write barrier. Bit plane 2
+    // certifies an unmodified, ordinary idle object. Plane 3 watches nav nodes
+    // whose EndPoint/Cost have been checked since their last writable access.
+    pub(crate) fn reset(&mut self){ self.0.clear(); self.invalidate020(); }
+    pub(crate) fn invalidate020(&mut self){
+        self.1.clear();
+        self.2 = false;
+        for mask in &mut self.0 { mask[2]=0; mask[3]=0; }
+    }
+    #[inline]
+    pub(crate) fn idle020(&self, actor:ObjectId)->bool {
+        let i=actor.0 as usize;
+        self.0.get(i>>5).is_some_and(|p| p[2] & (1u32<<(i&31)) !=0)
+    }
+    pub(crate) fn mark_idle020(&mut self,actor:ObjectId) {
+        let i=actor.0 as usize;
+        if let Some(p)=self.0.get_mut(i>>5){p[2]|=1u32<<(i&31)}
+    }
+    pub(crate) fn watch020(&mut self, actor:ObjectId)->bool {
+        let i=actor.0 as usize;
+        let Some(p)=self.0.get_mut(i>>5) else{return false};
+        p[3]|=1u32<<(i&31);
+        true
+    }
+    pub(crate) fn take_nav020(&mut self)->(bool,Vec<ObjectId>){
+        (self.2,std::mem::take(&mut self.1))
+    }
+    pub(crate) fn finish_nav020(&mut self, mut ids:Vec<ObjectId>, complete:bool){
+        ids.clear();
+        self.1=ids;
+        self.2=complete;
+    }
     fn track(&mut self, i:usize, add:bool) {
         let w=i/32;
         let bit=1u32<<(i%32);
         if add {
-            if w>=self.0.len(){ self.0.resize(w+1,[0;2]); }
+            if w>=self.0.len(){ self.0.resize(w+1,[0;4]); }
             self.0[w][0]|=bit;
             self.0[w][1]|=bit;
         }else if let Some(pair)=self.0.get_mut(w) {
@@ -639,7 +718,13 @@ impl KarmaIndex92 {
     }
     #[inline] fn wake(&mut self,i:usize){
         if let Some(pair)=self.0.get_mut(i/32){
-            pair[1]|=pair[0] & (1u32<<(i%32));
+            let bit=1u32<<(i%32);
+            pair[1]|=pair[0] & bit;
+            pair[2]&=!bit;
+            if pair[3]&bit!=0 {
+                pair[3]&=!bit;
+                self.1.push(ObjectId(i as u32));
+            }
         }
     }
     #[inline] pub(crate) fn words(&self)->usize { self.0.len() }
@@ -724,11 +809,13 @@ impl ObjectSlots600{
         self.length+=1;
     }
     pub(crate) fn allocated600(&mut self)->impl Iterator<Item=(usize,&mut Object)>{
+        self.karma92.invalidate020();
         self.sight95.clear();
         self.pages.iter_mut().enumerate().filter_map(|(i,page)|page.as_mut().map(|p|(i,p)))
             .flat_map(|(i,page)|page.iter_mut().enumerate().map(move |(j,obj)|(i*OBJECT_PAGE600+j,obj)))
     }
     pub(crate) fn reclaim600(&mut self)->usize{
+        self.karma92.invalidate020();
         self.sight95.clear();
         let mut bytes=0;
         for page in &mut self.pages{
@@ -791,5 +878,91 @@ impl ObjectStore {
         self.set(actor,Prop::SaveAnim,Value::Name(anim));
         self.set(actor,Prop::SaveFrame,Value::Float(frame));
         self.set(actor,Prop::SaveRate,Value::Float(rate));
+    }
+}
+
+#[test]
+fn dirty020_tracks_exact_ids_through_aliases_bulk_cow_and_retirement() {
+    let mut store=ObjectStore::default();
+    for _ in 0..103 {store.objects.push(retired600());}
+    for i in [31,32,63,64,98]{store.track72(ObjectId(i),true);}
+    let ids=[31,32,63,64,98].map(ObjectId);
+    for id in ids {
+        assert!(store.objects.karma92.watch020(id));
+        store.objects.karma92.mark_idle020(id);
+    }
+    store.objects.karma92.finish_nav020(vec![],true);
+    let (_image,_)=store.image78();
+    store.objects[64].mem_mut_unstamped();
+    store.objects[32].mem_mut(0,Stamp::Written);
+    store.objects[32].mem_mut_unstamped();
+    store.objects[65].mem_mut_unstamped();
+    let (ok,v)=store.objects.karma92.take_nav020();
+    assert!(ok);
+    assert_eq!(v,[ObjectId(64),ObjectId(32)]);
+    assert_eq!(ids.map(|id|store.objects.karma92.idle020(id)),[true,false,true,false,true]);
+    store.objects.karma92.finish_nav020(v,true);
+    let _=store.objects.allocated600().count();
+    assert!(!store.objects.karma92.take_nav020().0);
+    assert!(ids.iter().all(|id|!store.objects.karma92.idle020(*id)));
+    store.objects.karma92.mark_idle020(ObjectId(31));
+    store.objects.reclaim600();
+    assert!(!store.objects.karma92.idle020(ObjectId(31)));
+    store.objects.karma92.reset();
+    assert!(!store.objects.karma92.watch020(ObjectId(31)));
+}
+
+#[cfg(test)]
+mod scalar_checks020 {
+    use super::*;
+    use p2_test_package::{PackageBuilder, PropertyType};
+    use p2_package::Loader;
+
+    #[test]
+    fn fast_store_matches_original_values_stamps_and_wakes() {
+        let mut package=PackageBuilder::new("Stores");
+        let actor=package.class("Actor", None);
+        package.property(actor,"TimerCounter",PropertyType::Float,0);
+        package.property(actor,"DrawScale",PropertyType::Float,0);
+        package.property(actor,"bHidden",PropertyType::Bool,0);
+        package.property(actor,"Health",PropertyType::Int,0);
+        package.property(actor,"Owner",PropertyType::Object,0);
+        package.property(actor,"Tag",PropertyType::Name,0);
+        package.property(actor,"Physics",PropertyType::Byte,0);
+        let dir=package.write_to_temp("scalar020").unwrap();
+        let mut loader=Loader::new(&dir,&["*.u".into()]).unwrap();
+        loader.load_scripts().unwrap();
+        let mut vm=crate::Vm::new(Arc::new(loader));
+        let class=vm.find_class("Stores","Actor").unwrap();
+        let a=vm.new_object(class,None);
+        let b=vm.new_object(class,None);
+        let st=&mut vm.store;
+        st.track72(a,true);
+        let mut x=0x9a95_u32;
+        for i in 0..1024 {
+            x=x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let f=f32::from_bits(x);
+            for (p,value) in [
+                (Prop::TimerCounter,Value::Float(f)),(Prop::DrawScale,Value::Float(f)),
+                (Prop::Health,Value::Int(x as i32)),(Prop::bHidden,Value::Bool(x&4!=0)),
+                (Prop::Owner,Value::Object((i%3==0).then_some(a))), (Prop::Tag,Value::Name(NameId(x))),
+                (Prop::Physics,Value::Byte(x as u8)),(Prop::TimerCounter,Value::Int(x as i32)),
+                (Prop::Health,Value::Float(f)),(Prop::TimerRate,Value::Float(1.0))
+            ] {
+                for _ in 0..2 {
+                    st.next_stamp();
+                    st.objects.karma92.mark_idle020(a);
+                    let ok=st.set(a,p,value.clone());
+                    assert_eq!(ok,st.set_general020(b,p,value.clone()));
+                    assert_eq!(st.objects.karma92.idle020(a),!ok);
+                    assert_eq!(st.object(a).mem().words,st.object(b).mem().words);
+                    assert_eq!(st.object(a).written(),st.object(b).written());
+                    assert_eq!(st.object(a).drawn(),st.object(b).drawn());
+                }
+            }
+        }
+        let (frozen,_)=st.image78();
+        st.set(a,Prop::Health,Value::Int(123));
+        assert_eq!(frozen.object(a).mem().words,st.object(b).mem().words);
     }
 }

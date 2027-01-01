@@ -49,7 +49,7 @@ static void status_draw79e(Status79e d){
         vita2d_draw_texture_scale(brand,211.f-.5f*w*zoom,138.f-.5f*h*zoom,zoom,zoom);
     }else panel_text79f(211,106,46,325,.5f,MENU_FOCUS47,"POSTAL 2",1);
     panel_text79f(211,219,21,354,.5f,ink,"Postal 2 - Vita Port",0);
-    panel_text79f(211,247,28,326,.5f,paper,"v0.1.3 public beta",1);
+    panel_text79f(211,247,28,326,.5f,paper,"v0.2.0",1);
     panel_text79f(211,308,18,368,.5f,ink,PORT91("Рекомендуемая версия","Recommended version"),0);
     panel_text79f(211,334,23,368,.5f,paper,"Steam / GOG   v5100",0);
     panel_text79f(211,363,20,368,.5f,paper,PORT91("Английская версия с xPatch","English with xPatch installed"),0);

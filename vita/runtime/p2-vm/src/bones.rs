@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use p2_assets::pose::{Frame, LocalBone, MeshDirection, blend_local, bone_frames, channel_weight, controlled, mesh_direction, mesh_to_world, subtree, tween_pose};
+use p2_assets::pose::{Frame, LocalBone, MeshDirection, blend_sampled015, bone_frames, channel_weight, controlled, mesh_direction, mesh_to_world, tween_pose};
 use p2_assets::{MeshAnimation, SkeletalMesh, read_mesh_animation, read_primitive_sphere, read_skeletal_mesh};
 
 use p2_math::{Rotator, Vector};
@@ -391,21 +391,20 @@ impl<L: LoaderRef> Vm<L> {
             } else {seq79g.num_frames.max(1) as f32};
             let pose = animation.animation.pose_at(sequence, state.frame.max(0.0) * span);
             let tracks = self.media.bone_data.bone_map(mesh_object, mesh, animation_object, &animation);
-            let mut posed: Vec<LocalBone> = tracks.iter().zip(&mesh.mesh.bones).map(|(&track, b)| track.and_then(|t| pose.get(t)).unwrap_or_else(|| (b.orientation,b.position))).collect();
-            if let Some((from, weight)) = state.tween() {
-                tween_pose(from, &mut posed, weight);
-            }
             if channel == 0 {
-                local = Some(posed);
+                let mut posed: Vec<LocalBone> = tracks.iter().zip(&mesh.mesh.bones).map(|(&track, b)| track.and_then(|t| pose.get(t)).unwrap_or_else(|| (b.orientation,b.position))).collect();
+                if let Some((from, weight)) = state.tween() {
+                    tween_pose(from, &mut posed, weight);
+                }
+                local=Some(posed);
             } else {
                 let base = local.get_or_insert_with(|| mesh.mesh.bones.iter().map(|b| (b.orientation,b.position)).collect());
-                for ((over, under), track) in posed.iter_mut().zip(base.iter()).zip(tracks.iter()) {
-                    if track.is_none() {
-                        *over = *under;
-                    }
-                }
                 let start = (state.blend_bone != NameId::NONE).then(|| self.media.bone_data.mesh_bone(&self.store, mesh_object, mesh, state.blend_bone)).flatten();
-                blend_local(base, &posed, channel_weight(state.blend_alpha, state.frame, state.blend_in_time), &subtree(&mesh.parents, start));
+                let bones=&mesh.mesh.bones;
+                blend_sampled015(base,&tracks,&mesh.parents,start,
+                    channel_weight(state.blend_alpha,state.frame,state.blend_in_time),
+                    state.tween().map(|(src,w)|(src.as_ref(),w)),tracks.len().min(bones.len()),
+                    |i,t| pose.get(t).unwrap_or_else(|| (bones[i].orientation,bones[i].position)));
             }
         }
         local
@@ -686,6 +685,29 @@ pub fn install_rigs500(root:&std::path::Path)->Option<usize>{
 
 
 impl<L:LoaderRef> Vm<L> {
+    // Keep the head in its model space: the renderer attaches it to the
+    // exact body pose being drawn, including the baked body LOD.
+    pub fn facial_frames0112(&mut self, actor: ObjectId) -> Option<Vec<Frame>> {
+        let (channel, animation) = self.anim_channel(actor, 2)?;
+        if channel.sequence == NameId::NONE || channel.blend_alpha <= 0.0 {
+            return None;
+        }
+        let (animation, sequence) = (animation?, channel.sequence);
+        let id = self.store.object_of(actor, Prop::Mesh)?;
+        let mesh = self.posed_mesh(id)?;
+        if mesh.mesh.bones.is_empty() || mesh.mesh.bones.len() > 256 {
+            return None;
+        }
+        let m = &mesh.mesh;
+        let world = mesh_to_world(
+            [0.; 3].into(), [0; 3].into(), [1.; 3].into(), [0.; 3].into(),
+            m.scale, m.origin, m.rot_origin,
+        );
+        let frames = self.pose_placed55(actor, id, &mesh, world);
+        self.media.bone_data.sequences.get(&(animation, sequence))?.as_ref()?;
+        Some(frames)
+    }
+
     pub fn render_frames30(&mut self, actor:ObjectId)->Option<Arc<[Frame]>> {
         let (_,frames)=self.world_bone_frames(actor)?;
         // The VM also uses reference frames for sockets and collision. Only

@@ -2,23 +2,25 @@
 
 # POSTAL 2 Vita Port
 
-**0.1.3 Public Beta**
+**0.2.0 Public Beta**
 
 <p align="center">
   <img src="docs/media/vita-icon.png" alt="POSTAL 2 Vita Port icon" width="72"><br>
   <img src="docs/media/vita-startup.png" alt="POSTAL 2 Vita Port startup screen" width="680">
 </p>
 
-An unofficial PlayStation Vita port of POSTAL 2 by **@pronitar**, based on **P2Reimplemented 0.5.1**, an open-source reimplementation of the game's engine in Rust. The port adapts the controls, radar and HUD for PS Vita. Port-specific menus are available in English and Russian. [Upstream project](https://github.com/p2HookedDev/Postal-2-Reimplemented)
+An unofficial PlayStation Vita port of POSTAL 2 with controls and an interface adapted for the handheld. The public beta focuses on the main campaign.
 
-Game files are available in the project’s Telegram channel. [Postal 2 – Vita Port](https://t.me/postal2vita)
+## What changed since v0.1.3
+
+Since v0.1.3, we’ve updated lighting and terrain, restored road markings and missing scenery, and fixed object behavior after explosions, several scripted events, and cutscene audio. We’ve also updated the save list and expanded the stick sensitivity range. Heavy fights can still cause frame-rate drops.
 
 ## Installation
 
 You need a homebrew-enabled PS Vita, VitaShell, the **required CapUnlocker plugin**, your own PC copy of POSTAL 2. Allow about 7 GB of free space on `ux0:` for the extracted game data, plus a little extra for saves and settings. The recommended setup is **v5100 from Steam or GOG with xPatch 3.1**.
 
 1. Install CapUnlocker and restart your PS Vita. [CapUnlocker instructions](https://github.com/GrapheneCt/CapUnlocker)
-2. Download `postal2-vita-0.1.3-public.vpk` from [GitHub Release v0.1.3](https://github.com/pronitar/Postal2-VitaPort/releases/tag/v0.1.3) and install it through VitaShell.
+2. Download `postal2-vita-0.2.0-public.vpk` from [GitHub Release v0.2.0](https://github.com/pronitar/Postal2-VitaPort/releases/tag/v0.2.0) and install it through VitaShell.
 3. Copy your game data to `ux0:data/POSTAL2Complete/`. Check that `ux0:data/POSTAL2Complete/System/Version.ini` exists.
 4. Launch the port from LiveArea.
 

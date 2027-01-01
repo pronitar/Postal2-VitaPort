@@ -132,7 +132,7 @@ fn key(path: &str) -> u32 {
         (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(16777619)
     })
 }
-// PVM3 keeps the GPU geometry layout and appends CPU-only skeletal data.
+// PVM4 keeps the GPU geometry layout and appends CPU-only skeletal data.
 // Each wedge stores all original influences, in inverse bind coordinates.
 // Coordinates are premultiplied by their weight, including the homogeneous w.
 fn write_rig(m: &SkeletalMesh, inv: &[pose::Frame], head: Option<usize>) -> Option<Vec<u8>> {
@@ -196,7 +196,11 @@ impl Model {
             &[
                 hash,
                 n as u32,
-                self.poses.len() as u32,
+                self.poses.len() as u32 | if self.poses.len() == 1 && !self.rig.is_empty() {
+                    1 << 31
+                } else {
+                    0
+                },
                 self.parts.len() as u32,
                 self.head,
             ],
@@ -283,6 +287,16 @@ fn frame(m: &SkeletalMesh) -> pose::Frame {
 fn face(l: &Loader, id: PackageId, index: usize, atlas: &mut Atlas) -> Option<Model> {
     let mesh = export500(l, id, index, read_skeletal_mesh)?;
     let f = frame(&mesh);
+    let parents: Vec<_> = mesh.bones.iter().map(|b| b.parent).collect();
+    let rest: Vec<_> = mesh.bones.iter().map(|b| (b.orientation, b.position)).collect();
+    let rig = if (1..=256).contains(&mesh.bones.len()) {
+        pose::bone_frames(&parents, &rest, |_| 1., &[])
+            .iter().map(pose::Frame::inverse).collect::<Option<Vec<_>>>()
+            .and_then(|inverse| write_rig(&mesh, &inverse, None))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut head_sections70=Vec::new();
     let mut parts = vec![];
     for sec in &mesh.sections {
@@ -301,7 +315,7 @@ fn face(l: &Loader, id: PackageId, index: usize, atlas: &mut Atlas) -> Option<Mo
         }
     }
     Some(Model {
-        rig: vec![],
+        rig,
         head: 0,
         sockets: vec![],
         poses: vec![
@@ -1135,14 +1149,17 @@ pub fn build500(root: &std::path::Path, pl: bool) -> Result500<Models500> {
                 if outer==0 {paths.push(format!("{name}.{path}"));}
             }
         }
-        if name == "heads" {
-            paths.clear();
+        if matches!(name.as_str(), "heads" | "MoreHeads" | "AW_Heads") {
+            paths.retain(|path| !path.ends_with(".*"));
             let p = &loader
                 .package(loader.loaded_id(&name).ok_or("heads")?)
                 .package;
             for e in &p.exports {
                 if p2_script::class_name(p, e) == "SkeletalMesh" {
-                    paths.push(format!("heads.{}", p.name(e.object_name)));
+                    let path = format!("{name}.{}", p.name(e.object_name));
+                    if !paths.iter().any(|known| known.eq_ignore_ascii_case(&path)) {
+                        paths.push(path);
+                    }
                 }
             }
         }
@@ -1303,7 +1320,7 @@ pub fn build500(root: &std::path::Path, pl: bool) -> Result500<Models500> {
     data.resize((data.len() + 3) & !3, 0);
     stats.rigs = rigs.len();
     data.extend(rigs);
-    let mut out = b"PVM3".to_vec();
+    let mut out = b"PVM4".to_vec();
     words(
         &mut out,
         &[
@@ -1577,9 +1594,9 @@ fn order510(idx:&mut Vec<u16>,verts:usize)->bool{
 }
 
 pub fn cached514(root:&std::path::Path,pl:bool)->Result500<Models500>{
-    let key=crate::cache514::Key::new(root,if pl{"pl-rigs"}else{"base-rigs"},if pl{"pl-rigs92"}else{"pvm-skin92"},48<<20);
+    let key=crate::cache514::Key::new(root,if pl{"pl-rigs"}else{"base-rigs"},if pl{"pl-heads0112"}else{"pvm-heads0112"},48<<20);
     if let Some(key)=&key && let Some(bytes)=key.bytes()
-        && bytes.len()>=20 && matches!(&bytes[..4],b"PVM2"|b"PVM3"){
+        && bytes.len()>=20 && &bytes[..4]==b"PVM4"{
         return Ok(Models500{bytes,stats:Stats500::default(),cursor:0})
     }
     let m=build500(root,pl)?;

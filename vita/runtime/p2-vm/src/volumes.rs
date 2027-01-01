@@ -43,17 +43,26 @@ impl<L: LoaderRef> Vm<L> {
         }
         self.refresh_volume_table();
         let table = std::mem::take(&mut self.world.primitives.volume_table);
-        let mut held = 0;
-        let in_box = table
-            .iter()
-            .filter(|entry| {
+        let indexed = (!self.diagnostics.count_work)
+            .then(|| self.world.primitives.volume_grid.candidates(point))
+            .flatten();
+        let inside = |vm: &mut Self, v| vm.encompasses(v, point);
+        let best = if let Some(mask) = indexed {
+            highest_priority(self, default, volume_candidates(mask).filter_map(|index| {
+                let entry = &table[index];
+                box_holds(entry.bounds, point).then_some(entry.volume)
+            }), candidate, inside)
+        } else {
+            let mut held = 0;
+            let in_box = table.iter().filter(|entry| {
                 let holds = box_holds(entry.bounds, point);
                 held += usize::from(holds);
                 holds
-            })
-            .map(|entry| entry.volume);
-        let best = highest_priority(self, default, in_box, candidate, |vm, v| vm.encompasses(v, point));
-        self.count_n(crate::profiling::Work::VolumeBoxReject, table.len() - held);
+            }).map(|entry| entry.volume);
+            let best = highest_priority(self, default, in_box, candidate, inside);
+            self.count_n(crate::profiling::Work::VolumeBoxReject, table.len() - held);
+            best
+        };
         self.world.primitives.volume_table = table;
         Ok(Some(best))
     }
@@ -73,7 +82,7 @@ impl<L: LoaderRef> Vm<L> {
                 list
             }
         };
-        let mut table = std::mem::take(&mut self.world.primitives.volume_table);
+        let mut table = std::mem::take(&mut self.world.primitives.volume_table_next);
         table.clear();
         for &volume in volumes.iter() {
             if !self.store.is_deleted(volume)
@@ -83,7 +92,11 @@ impl<L: LoaderRef> Vm<L> {
                 table.push(VolumeBox { bounds: place.world_bounds, volume });
             }
         }
-        self.world.primitives.volume_table = table;
+        if table != self.world.primitives.volume_table {
+            self.world.primitives.volume_grid.rebuild(&table);
+        }
+        std::mem::swap(&mut self.world.primitives.volume_table, &mut table);
+        self.world.primitives.volume_table_next = table;
         self.world.primitives.volume_table_frame = Some(frame);
     }
 
@@ -140,12 +153,21 @@ impl<L: LoaderRef> Vm<L> {
             if self.store.is_deleted(volume) || !self.store.is_a(volume, Kind::Volume) || !self.check_volume_place(volume, frame) {
                 continue;
             }
+            // check_volume_place above validates the brush once. link_touching only
+            // updates the contact tables, so the bounds are invariant until the next volume.
+            let bounds020 = self.world.primitives.volumes[&volume].world_bounds;
+            let mut culled020 = 0usize;
             for &(actor, at) in &inside {
+                if !box_holds(bounds020, at) {
+                    culled020 += 1;
+                    continue;
+                }
                 if self.encompasses(volume, at) {
                     self.link_touching(actor, volume);
                     self.link_touching(volume, actor);
                 }
             }
+            self.count_n(crate::profiling::Work::VolumeBoxReject, culled020);
         }
     }
 
@@ -279,6 +301,90 @@ fn highest_priority<C, T: Copy>(
     best.0
 }
 
+// Index positions in the existing volume table. Set bits are visited in
+// table order, so equal priorities and the exact geometry test behave as
+// in the linear walk. The index never stores mutable volume properties.
+const VOLUME_CELL: f32 = 512.0;
+const MAX_INDEX_COORD: f32 = 16_777_216.0;
+const MAX_CELLS_PER_VOLUME: i64 = 32;
+const MIN_INDEXED_VOLUMES: usize = 8;
+const VOLUME_WORDS: usize = 8;
+type VolumeMask = [u32; VOLUME_WORDS];
+
+#[derive(Default)]
+pub(crate) struct VolumeGrid {
+    cells: rustc_hash::FxHashMap<(i32, i32), VolumeMask>,
+    wide: VolumeMask,
+}
+
+fn volume_cell(point: Vector) -> Option<(i32, i32)> {
+    (point.x.abs() <= MAX_INDEX_COORD && point.y.abs() <= MAX_INDEX_COORD).then(|| {
+        ((point.x / VOLUME_CELL).floor() as i32, (point.y / VOLUME_CELL).floor() as i32)
+    })
+}
+
+impl VolumeGrid {
+    fn rebuild(&mut self, table: &[VolumeBox]) {
+        self.cells.clear();
+        self.wide = [0; VOLUME_WORDS];
+        if !(MIN_INDEXED_VOLUMES..=VOLUME_WORDS * u32::BITS as usize).contains(&table.len()) {
+            return;
+        }
+        for (index, entry) in table.iter().enumerate() {
+            let word = index / u32::BITS as usize;
+            let bit = 1 << (index % u32::BITS as usize);
+            let cells = entry.bounds.and_then(|(min, max)| {
+                let (x0, y0) = volume_cell(min)?;
+                let (x1, y1) = volume_cell(max)?;
+                let size = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1);
+                (min.x <= max.x && min.y <= max.y && size <= MAX_CELLS_PER_VOLUME)
+                    .then_some((x0..=x1, y0..=y1))
+            });
+            let Some((xs, ys)) = cells else {
+                self.wide[word] |= bit;
+                continue;
+            };
+            for x in xs {
+                for y in ys.clone() {
+                    self.cells.entry((x, y)).or_default()[word] |= bit;
+                }
+            }
+        }
+        let wide_count: u32 = self.wide.iter().map(|word| word.count_ones()).sum();
+        if wide_count as usize > table.len() / 2 {
+            self.cells.clear();
+        }
+    }
+
+    fn candidates(&self, point: Vector) -> Option<VolumeMask> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let cell = volume_cell(point)?;
+        let mut mask = self.wide;
+        if let Some(local) = self.cells.get(&cell) {
+            for (word, local) in mask.iter_mut().zip(local) {
+                *word |= *local;
+            }
+        }
+        Some(mask)
+    }
+}
+
+fn volume_candidates(mask: VolumeMask) -> impl Iterator<Item = usize> {
+    mask.into_iter().enumerate().flat_map(|(word, mut bits)| {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(word * u32::BITS as usize + bit)
+        })
+    })
+}
+
+#[derive(PartialEq)]
 pub(crate) struct VolumeBox {
     bounds: Option<(Vector, Vector)>,
     volume: ObjectId,
@@ -528,5 +634,91 @@ mod tests {
         let value = Value::Struct(turned_frame().into_iter().map(Value::Vector).collect());
         assert_eq!(coords_of(Some(&value)), turned_frame());
         assert_eq!(coords_of(None), [Vector::new(0.0, 0.0, 0.0); 4]);
+    }
+}
+
+#[cfg(test)]
+mod volume_grid_tests {
+    use super::*;
+
+    fn assert_same_candidates(grid: &VolumeGrid, table: &[VolumeBox], point: Vector) {
+        let expected = table.iter().filter_map(|entry|
+            box_holds(entry.bounds, point).then_some(entry.volume)).collect::<Vec<_>>();
+        let checked = grid.candidates(point).map(|mask| {
+            volume_candidates(mask).filter_map(|index| {
+                let entry = &table[index];
+                box_holds(entry.bounds, point).then_some(entry.volume)
+            }).collect::<Vec<_>>()
+        });
+        if let Some(checked) = checked {
+            // Equal priorities select the first enclosing candidate.
+            assert_eq!(checked, expected, "{point:?}");
+        } else {
+            assert!(grid.cells.is_empty() || volume_cell(point).is_none());
+        }
+    }
+
+    #[test]
+    fn volume_grid_preserves_query_order_and_handles_boundaries_and_motion() {
+        let mut table = (0..256).map(|index| {
+            let x = (index as i32 % 16 - 8) as f32 * VOLUME_CELL;
+            let y = (index as i32 / 16 - 8) as f32 * VOLUME_CELL;
+            let bounds = Some(([x, y, -20.0].into(), [x + VOLUME_CELL, y + VOLUME_CELL, 20.0].into()));
+            VolumeBox { bounds, volume: ObjectId(1000 - index) }
+        }).collect::<Vec<_>>();
+        table[15].bounds = None;
+        table[31].bounds = Some(([-1e6, -1e6, 0.0].into(), [1e6, 1e6, 20.0].into()));
+        table[32].bounds = Some(([f32::NAN, -40.0, 0.0].into(), [f32::NAN, 40.0, 20.0].into()));
+        table[127].bounds = Some(([100.0, -40.0, 0.0].into(), [-100.0, 40.0, 20.0].into()));
+        table[255].bounds = Some(([0.0, 0.0, 0.0].into(), [VOLUME_CELL, VOLUME_CELL, 20.0].into()));
+        let mut grid = VolumeGrid::default();
+        for moved in [false, true] {
+            if moved {
+                table[255].bounds = Some(([-3000.0, -3000.0, -20.0].into(), [-2500.0, -2500.0, 20.0].into()));
+                table.remove(12);
+            }
+            grid.rebuild(&table);
+            assert!(!grid.cells.is_empty());
+            for x in -9..=9 {
+                for y in -9..=9 {
+                    for dz in [-30.0, 0.0, 20.0] {
+                        for offset in [-0.125, 0.0, 0.125] {
+                            let point = [x as f32 * VOLUME_CELL + offset, y as f32 * VOLUME_CELL, dz];
+                            assert_same_candidates(&grid, &table, point.into());
+                        }
+                    }
+                }
+            }
+            for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e30, 1e30] {
+                assert!(grid.candidates([x, 0.0, 0.0].into()).is_none());
+            }
+            let query = grid.candidates([0.0, 0.0, 0.0].into()).unwrap();
+            // Four cells meet at the origin. Four always-checked shapes and the
+            // additional overlapping box at 255 are also present until it moves.
+            let expected: &[usize] = if moved {
+                &[14, 30, 31, 118, 119, 126, 134, 135] // index 12 was removed
+            } else {
+                &[15, 31, 32, 119, 120, 127, 135, 136, 255]
+            };
+            assert_eq!(volume_candidates(query).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn volume_grid_falls_back_when_building_it_cannot_help() {
+        let mut grid = VolumeGrid::default();
+        let mut table = (0..257).map(|id| VolumeBox {
+            bounds: Some(([0.0, 0.0, 0.0].into(), [1.0, 1.0, 1.0].into())), volume: ObjectId(id)
+        }).collect::<Vec<_>>();
+        let point = [0.0; 3].into();
+        grid.rebuild(&table[..7]);
+        assert!(grid.candidates(point).is_none());
+        grid.rebuild(&table);
+        assert!(grid.candidates(point).is_none());
+        for entry in &mut table[..6] {
+            entry.bounds = None;
+        }
+        grid.rebuild(&table[..11]);
+        assert!(grid.candidates(point).is_none());
     }
 }

@@ -1,6 +1,6 @@
 // Vita 4.2 VM verify=0
 use std::sync::{Arc, OnceLock, atomic::{AtomicU64, AtomicUsize, Ordering}};
-use super::{SITE_FUNCTION_MASK, UNLINKED};
+use super::{SITE_FUNCTION_BITS, SITE_FUNCTION_MASK, SITE_STATE_BITS, UNLINKED, site_key};
 
 use p2_math::{Rotator, Vector};
 use p2_script::{Callee, Expr, Statement};
@@ -103,26 +103,105 @@ struct Site {
 // P2Reimplemented, p2HookedDev, GPL-3.0, 6c3d38584ab0e6106b3fe227c3396921df6b0bab
 const WAYS: usize = 4;
 
+// Only sites with repeated evictions expand. At most 64 such tables can
+// hold 128 entries each (64 KiB of entries across live code in the process).
+const EXPANSION_THRESHOLD: usize = WAYS + 12;
+const EXPANDED_SETS: usize = 32;
+const EXPANDED_LIMIT: usize = 64;
+static EXPANDED_LIVE: AtomicUsize = AtomicUsize::new(0);
+
 struct Ways {
     entries: [AtomicU64; WAYS],
     next: AtomicUsize,
+    expanded: OnceLock<Option<Box<ExpandedWays>>>,
 }
 
 impl Ways {
     fn new() -> Self {
-        Self { entries: std::array::from_fn(|_| AtomicU64::new(UNLINKED)), next: AtomicUsize::new(0) }
+        Self {
+            entries: std::array::from_fn(|_| AtomicU64::new(UNLINKED)),
+            next: AtomicUsize::new(0),
+            expanded: OnceLock::new(),
+        }
     }
 
     fn get(&self, key: u64) -> Option<usize> {
-        let held = self.entries.iter().map(|entry| entry.load(Ordering::Relaxed)).find(|held| held & !SITE_FUNCTION_MASK == key)?;
+        let entries = self.expanded.get().and_then(Option::as_deref)
+            .map_or(&self.entries, |expanded| expanded.bucket(key));
+        let held = entries.iter().map(|entry| entry.load(Ordering::Relaxed))
+            .find(|held| held & !SITE_FUNCTION_MASK == key)?;
         usize::try_from(held & SITE_FUNCTION_MASK).ok()
     }
 
     fn put(&self, key: u64, function: &Function) {
-        if u64::from(function.index) < SITE_FUNCTION_MASK {
-            let way = self.next.fetch_add(1, Ordering::Relaxed) % WAYS;
-            self.entries[way].store(key | u64::from(function.index), Ordering::Relaxed);
+        let index = u64::from(function.index);
+        if index >= SITE_FUNCTION_MASK {
+            return;
         }
+        self.store(key | index);
+    }
+
+    fn store(&self, packed: u64) {
+        let next = self.next.fetch_add(1, Ordering::Relaxed);
+        if next >= EXPANSION_THRESHOLD
+            && let Some(expanded) = self.expanded.get_or_init(|| ExpandedWays::new(&self.entries))
+        {
+            expanded.put(packed, next);
+        } else {
+            self.entries[next % WAYS].store(packed, Ordering::Relaxed);
+        }
+    }
+}
+
+struct ExpandedWays {
+    sets: [[AtomicU64; WAYS]; EXPANDED_SETS],
+}
+
+impl ExpandedWays {
+    fn new(previous: &[AtomicU64; WAYS]) -> Option<Box<Self>> {
+        EXPANDED_LIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < EXPANDED_LIMIT).then_some(count + 1)
+        }).ok()?;
+        let cache = Box::new(Self {
+            sets: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(UNLINKED))),
+        });
+        for (next, entry) in previous.iter().enumerate() {
+            cache.put(entry.load(Ordering::Relaxed), next);
+        }
+        Some(cache)
+    }
+
+    fn bucket(&self, packed: u64) -> &[AtomicU64; WAYS] {
+        let class = (packed >> (SITE_FUNCTION_BITS + SITE_STATE_BITS)) as u32;
+        let state = ((packed >> SITE_FUNCTION_BITS) as u32) & ((1 << SITE_STATE_BITS) - 1);
+        let mixed = (class.wrapping_mul(37) ^ state).wrapping_mul(0x9e3779b9);
+        &self.sets[(mixed >> (u32::BITS - EXPANDED_SETS.ilog2())) as usize]
+    }
+
+    fn put(&self, packed: u64, next: usize) {
+        if packed == UNLINKED {
+            return;
+        }
+        let key = packed & !SITE_FUNCTION_MASK;
+        let entries = self.bucket(packed);
+        let mut empty = None;
+        for entry in entries {
+            let old = entry.load(Ordering::Relaxed);
+            if old & !SITE_FUNCTION_MASK == key {
+                entry.store(packed, Ordering::Relaxed);
+                return;
+            }
+            if old == UNLINKED {
+                empty = Some(entry);
+            }
+        }
+        empty.unwrap_or(&entries[next % WAYS]).store(packed, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ExpandedWays {
+    fn drop(&mut self) {
+        EXPANDED_LIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -309,6 +388,20 @@ impl<L: LoaderRef> Code<L> {
     }
 
     fn assignment(&mut self, target: &Expr, value: &Expr, local_field: LocalField<'_>) -> StmtFn<L> {
+        // A direct local has no owner stamp, index, callback or mutable path.
+        // Resolve its immutable layout once. Still evaluate the RHS before writing.
+        let mut direct=unlink(target).0;
+        while let Expr::BoolVariable(inner)=direct { direct=unlink(inner).0; }
+        if let Expr::LocalVariable(reference)=direct && let Some(field)=local_field(*reference) {
+            let rhs=self.expr(value,local_field);
+            return stmt_fn(move |code,vm,frame| {
+                vm.count(Work::Statement);
+                let this=frame.this;
+                let v=code.eval(rhs,vm,frame,this)?;
+                vm.store.memory.write_field(&field,&mut frame.locals,v);
+                Ok(Flow::Next)
+            });
+        }
         let (value, target) = (self.expr(value, local_field), self.place(target, local_field));
         stmt_fn(move |code, vm, frame| {
             vm.count(Work::Statement);
@@ -544,13 +637,27 @@ impl<L: LoaderRef> Code<L> {
         if !site.script {
             return vm.eval(frame, site.whole.as_deref().expect("non-script fallback"), context);
         }
-        if vm.call_on_stub(frame, site.callee, context) {
-            return Ok(Value::Int(0));
-        }
-        let class = vm.context_class(context)?.unwrap_or(frame.class);
-        let key = match site.callee {
-            Callee::Virtual(_) | Callee::Global(_) => vm.dispatch_key(site.callee, context, class).1,
-            _ => None,
+        // A live instance already has a class. Resolve it once for the
+        // dispatch key; an unresolved object can still load as a stub/class.
+        let (class, key) = if let Some(target) = context
+            && let Some(class) = vm.store.object(target).class
+        {
+            let key = match site.callee {
+                Callee::Virtual(_) => site_key(class, vm.object_state_key(target)),
+                Callee::Global(_) => site_key(class, 0),
+                _ => None,
+            };
+            (class, key)
+        } else {
+            if vm.call_on_stub(frame, site.callee, context) {
+                return Ok(Value::Int(0));
+            }
+            let class = vm.context_class(context)?.unwrap_or(frame.class);
+            let key = match site.callee {
+                Callee::Virtual(_) | Callee::Global(_) => vm.dispatch_key(site.callee, context, class).1,
+                _ => None,
+            };
+            (class, key)
         };
         if let Some(key) = key
             && let Some(held) = site.resolved.get()
@@ -852,6 +959,23 @@ mod tests {
 
     fn statement(expr: Expr) -> Statement {
         Statement { offset: 0, expr }
+    }
+
+    #[test]
+    fn direct_local_stores019_keep_unresolved_and_read_paths() {
+        use crate::memory::{Field,Shape};
+        let resolve=|i| (i==1).then_some(Field{word:0,heap:0,words:1,heaps:0,dim:1,shape:Shape::Bool});
+        let assignment=|i|statement(Expr::LetBool{
+            target:Box::new(Expr::BoolVariable(Box::new(Expr::LocalVariable(i)))),
+            value:Box::new(Expr::True)});
+        let fast=Code::<&crate::Loader>::build78(&[assignment(1)],false,&resolve);
+        assert!(fast.places.is_empty());
+        assert_eq!(fast.exprs.len(),1);
+        let slow=Code::<&crate::Loader>::build78(&[assignment(2)],false,&resolve);
+        assert_eq!(slow.places.len(),1);
+        let read=Code::<&crate::Loader>::build78(&[statement(Expr::Let{
+            target:Box::new(Expr::LocalVariable(1)),value:Box::new(Expr::LocalVariable(1))})],false,&resolve);
+        assert_eq!(read.places.len(),1);
     }
 
     #[test]

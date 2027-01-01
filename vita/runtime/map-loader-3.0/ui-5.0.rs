@@ -30,6 +30,10 @@ fn loader(root: &Path) -> Result500<Loader> {
 // mip is valid until with_export30 returns. Decode it in that window instead
 // of retaining a second copy of the complete chain in the gameplay heap.
 pub(crate) fn pixels(l:&Loader,id:PackageId,index:usize)->Result500<(u32,u32,Vec<[u8;4]>)>{
+    sky_pixels0112(l,id,index,2048).map(|(image,_)|image)
+}
+
+fn sky_pixels0112(l:&Loader,id:PackageId,index:usize,max_side:u32)->Result500<(Pic57,[u32;2])>{
     l.package(id).with_export30(index,|pkg,bytes,e|{
         let mut table=pkg.clone();
         table.exports[index]=e.clone();
@@ -49,14 +53,20 @@ pub(crate) fn pixels(l:&Loader,id:PackageId,index:usize)->Result500<(u32,u32,Vec
         r.seek(obj.native_offset)?;
         let count=r.count()?;
         if count>24{return Err::<_,Box<dyn std::error::Error>>("bad UI mip count".into())}
+        let mut original=None;
         for _ in 0..count{
             let data=p2_assets::borrow_mip515(&mut r)?;
             let w=r.u32()?;let h=r.u32()?;r.bytes(2)?;
+            let base=*original.get_or_insert([w,h]);
+            // Keep normal authored mips. Only sky textures whose first mip
+            // exceeds the sky budget need the bounded source level.
+            let limit=if max_side==512 && base[0]<=1024 && base[1]<=1024 {1024} else {max_side};
             if data.is_empty(){continue}
             if w==0||h==0||w>2048||h>2048||data.len()<fmt.mip_bytes(w,h){
                 return Err("invalid size".into())
             }
-            return rgba_pixels(fmt,w,h,data,colors.as_ref()).ok_or_else(||"texture pixels".into())
+            if w>limit || h>limit {continue}
+            return rgba_pixels(fmt,w,h,data,colors.as_ref()).map(|image|(image,original.unwrap_or([w,h]))).ok_or_else(||"texture pixels".into())
         }
         Err("no resident UI mip".into())
     }).ok_or_else(||format!("bad {} texture {index}",l.package(id).name).into())
@@ -64,7 +74,10 @@ pub(crate) fn pixels(l:&Loader,id:PackageId,index:usize)->Result500<(u32,u32,Vec
 
 
 
+// Read UI resources directly from the installed game. The C side owns only the final texture.
+
 include!("native-5.7.rs");
+include!("sky0112.rs");
 include!("hud-5.7.rs");
 pub(super) fn hud(root: &Path) -> Result500<Vec<u8>> {
     let mut loader = loader(root)?;

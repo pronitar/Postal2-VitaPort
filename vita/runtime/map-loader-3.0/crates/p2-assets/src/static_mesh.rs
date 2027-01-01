@@ -229,6 +229,8 @@ fn read_mesh_section(r: &mut Reader) -> Result<MeshSection, Error> {
 pub struct DisplayMesh518 {
     pub sections: Vec<MeshSection>,
     pub positions: Vec<[f32;3]>,
+    pub normals: Vec<[f32;3]>,
+    pub colors018: Vec<[u8;4]>,
     pub uv0: Vec<[f32;2]>,
     pub indices: Vec<u16>,
     pub materials: Vec<i32>,
@@ -236,10 +238,10 @@ pub struct DisplayMesh518 {
 impl DisplayMesh518 {
     pub fn bytes518(&self)->usize{
         self.sections.capacity()*size_of::<MeshSection>() + self.positions.capacity()*12 +
-        self.uv0.capacity()*8 + self.indices.capacity()*2 + self.materials.capacity()*4
+        self.normals.capacity()*12 + self.colors018.capacity()*4 + self.uv0.capacity()*8 + self.indices.capacity()*2 + self.materials.capacity()*4
     }
 }
-pub fn read_display518(pkg:&Package, file:&[u8], export:&Export)->Result<DisplayMesh518,Error>{
+pub fn read_display518(pkg:&Package, file:&[u8], export:&Export, lighting:bool)->Result<DisplayMesh518,Error>{
     let mut r=pkg.export_reader(file,export)?;
     let props=read_properties(pkg,&mut r,&STATIC_MESH_LAYOUT)?;
     let materials=match member(&props,MATERIALS) {
@@ -253,13 +255,27 @@ pub fn read_display518(pkg:&Package, file:&[u8], export:&Export)->Result<Display
     skip_primitive(&mut r)?;
     let sections=array(&mut r,read_mesh_section)?;
     skip_box(&mut r)?;
-    let positions=array(&mut r,|r|{
-        let p=vec3(r)?;
-        r.bytes(12)?; // vertex normal, unused by this display pass
-        Ok(p)
-    })?;
+    let vertices = count(&mut r)?;
+    if vertices > r.remaining() / 24 { return Err(invalid("static mesh display vertices", r.pos())); }
+    let lighting = lighting && vertices <= 65_536;
+    let mut positions = Vec::new();
+    positions.try_reserve_exact(vertices).map_err(|_| invalid("asset memory", r.pos()))?;
+    let mut normals = Vec::new();
+    if lighting {
+        normals.try_reserve_exact(vertices).map_err(|_| invalid("asset memory", r.pos()))?;
+    }
+    for _ in 0..vertices {
+        positions.push(vec3(&mut r)?);
+        if lighting { normals.push(vec3(&mut r)?); } else { r.bytes(12)?; }
+    }
     r.i32()?;
-    skip_array(&mut r,4)?;
+    let colors018 = if lighting && matches!(member(&props, USE_VERTEX_COLOR), Some(StoredValue::Bool(true))) {
+        array(&mut r, |r| Ok(r.array::<4>()?))?
+    } else {
+        skip_array(&mut r,4)?;
+        Vec::new()
+    };
+    let colors018 = if colors018.len() == vertices { colors018 } else { Vec::new() };
     r.i32()?;
     skip_array(&mut r,4)?;
     r.i32()?;
@@ -271,5 +287,5 @@ pub fn read_display518(pkg:&Package, file:&[u8], export:&Export)->Result<Display
         r.bytes(8)?;
     }
     let indices=array(&mut r,|r|Ok(r.u16()?))?;
-    Ok(DisplayMesh518{sections,positions,uv0,indices,materials})
+    Ok(DisplayMesh518{sections,positions,normals,colors018,uv0,indices,materials})
 }

@@ -29,7 +29,7 @@ static void init_pause79f(void){
 static const char *label79f(int i){
     static const char *ru[]={"Читы","Сохранить игру","Загрузить игру","Опции","Достижения","Выйти",
         "Выйти на рабочий стол","Продолжить игру","Различные читы для дополнительного удовольствия!",
-        "Просмотреть супер-крутые достижения!","Недоступно во время ролика!","Сейчас недоступно!",
+        "Просмотреть супер-крутые достижения!","Недоступно во время ролика!","Недоступно в этом состоянии",
         "Вы уверены, что хотите выйти?","Да","Нет"};
     static const char *en[]={"Cheats","Save Game","Load Game","Options","Achievements","Quit Game",
         "Quit to Desktop","Resume Game","Grant yourself various cheats for extra fun!","View achievements!",
@@ -76,11 +76,16 @@ static int pause_menu79f(int sel,int paint){
     int hint=-1;
     for(int k=0;k<n;k++){
         int id=ids[k],disable=blocked79f(id);
-        unsigned color=disable?0xff898989u:k==sel?0xff5151ffu:MENU_IDLE47;
+        unsigned color=disable==11?MENU_IDLE47:disable?0xff898989u:k==sel?0xff5151ffu:MENU_IDLE47;
         caption27(480,top+39*k-14,21,824,.5f,color,label79f(id),1);
         if(k==sel)hint=disable?disable:id==P_CHEAT79F?8:id==P_AWARDS79F?9:-1;
     }
-    if(hint>=0)panel_text79f(480,top+39*(n-1)+20,17,850,.5f,0xffcacaca,label79f(hint),0);
+    if(hint==11){
+        /* The unavailable save hint is plain, left aligned and drawn once. */
+        vita2d_texture *font=plain418?plain418:plain93c?plain93c:font21;
+        const unsigned char *width=plain418?plain_widths418:plain93c?advances93c:advances;
+        drawtext27(font,width,224.f,437.f,16.f,0xffc0c0c0u,label79f(hint));
+    }else if(hint>=0)panel_text79f(480,top+39*(n-1)+20,17,850,.5f,0xffcacaca,label79f(hint),0);
     finish21(1);
     return n;
 }

@@ -25,7 +25,7 @@ impl Faces56{
         }
         self.truncate(to);
     }
-    fn sort56(&mut self,solid:usize)->Result500<()>{
+    fn sort56(&mut self,solid:usize,lightmaps:&LightMaps017)->Result500<()>{
         // Only the permutation is contiguous. A stable tie-break by source
         // index preserves the old triangle order (including coplanar faces).
         let n=self.len();
@@ -35,10 +35,9 @@ impl Faces56{
         if n>=256 && n<=1<<21 && keys.try_reserve_exact(n).is_ok(){
             for (i,t) in self.iter().enumerate(){
                 let (mat,x,y)=batch_key(t);
-                let light=t.material>>16;
-                if mat>=2048 || !(-1024..1024).contains(&x) || !(-1024..1024).contains(&y) || light & !0x81ff != 0 {break}
-                let rank=(light&511)|((light>>15)<<9);
-                keys.push((mat as u64)<<53 | ((x+1024) as u64)<<42 | ((y+1024) as u64)<<31 | (rank as u64)<<21 | i as u64);
+                if mat>=1024 || !(-1024..1024).contains(&x) || !(-1024..1024).contains(&y) {break}
+                let rank=lightmaps.rank(t.material);
+                keys.push((mat as u64)<<54 | ((x+1024) as u64)<<43 | ((y+1024) as u64)<<32 | (rank as u64)<<21 | i as u64);
             }
             if keys.len()==n{
                 let (a,b)=keys.split_at_mut(solid);
@@ -65,7 +64,7 @@ impl Faces56{
         order.extend(0..n as u32);
         let (a,b)=order.split_at_mut(solid);
         for part in [a,b]{
-            part.sort_unstable_by_key(|&i|(batch_key(self.get(i as usize)),self.get(i as usize).material>>16,i));
+            part.sort_unstable_by_key(|&i|(batch_key(self.get(i as usize)),lightmaps.rank(self.get(i as usize).material),i));
         }
         for start in 0..n{
             if order[start] as usize==start{continue}
@@ -81,10 +80,11 @@ impl Faces56{
         }
         Ok(())
     }
-    fn groups56(&self)->usize{
+    fn groups56(&self,lightmaps:&LightMaps017)->usize{
         let mut groups=0;let mut prev=None;let mut len=0;
         for face in self.iter(){
-            if len==48 || prev!=Some(face.material){groups+=1;len=0;prev=Some(face.material);}
+            let key=lightmaps.group(face.material);
+            if len==48 || prev!=Some(key){groups+=1;len=0;prev=Some(key);}
             len+=1;
         }
         groups

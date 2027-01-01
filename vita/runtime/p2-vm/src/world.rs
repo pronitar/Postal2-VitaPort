@@ -131,6 +131,7 @@ pub(crate) struct World {
     pub(crate) sweeps83: Sweeps83,
     map: Option<PackageId>,
     model: Option<Model>,
+    hearing_zone_hops020: std::cell::OnceCell<Vec<u8>>,
     hulls: BspHulls,
     zone_actors: Vec<Option<ObjectId>>,
     terrains: Vec<Terrain>,
@@ -333,21 +334,63 @@ impl SweepKey83 {
 
 const SWEEP_BITS83: u32 = 9;
 
+type SweepEntry = (SweepKey83, crate::physics::MoveHit);
+
 #[derive(Default)]
-pub(crate) struct Sweeps83(Vec<Option<(SweepKey83, crate::physics::MoveHit)>>);
+pub(crate) struct Sweeps83(Vec<[Option<SweepEntry>; 2]>);
 
 impl Sweeps83 {
     #[inline]
-    pub(crate) fn lookup(&self, key: &SweepKey83) -> Option<crate::physics::MoveHit> {
-        let (stored, value) = self.0.get(key.slot())?.as_ref()?;
-        (*stored == *key).then_some(*value)
+    pub(crate) fn lookup(&mut self, key: &SweepKey83) -> Option<crate::physics::MoveHit> {
+        let bucket = self.0.get_mut(key.slot())?;
+        if let Some((stored, value)) = bucket[0] && stored == *key {
+            return Some(value);
+        }
+        let (stored, value) = bucket[1]?;
+        if stored != *key {
+            return None;
+        }
+        // Keep the recently used result. Two alternating queries that hash
+        // to the same bucket would otherwise retrace the map on every probe.
+        bucket.swap(0, 1);
+        Some(value)
     }
 
     #[inline]
     pub(crate) fn record(&mut self, key: SweepKey83, value: crate::physics::MoveHit) {
         if self.0.is_empty() {
-            self.0.resize(1 << SWEEP_BITS83, None);
+            self.0.resize(1 << SWEEP_BITS83, [None; 2]);
         }
-        self.0[key.slot()] = Some((key, value));
+        let bucket = &mut self.0[key.slot()];
+        *bucket = [Some((key, value)), bucket[0]];
+    }
+}
+
+#[cfg(test)]
+mod tests_sweep_cache {
+    use super::*;
+    use crate::physics::MoveHit;
+
+    #[test]
+    fn colliding_sweeps_keep_exact_hits_and_evict_the_older_result() {
+        let zero = Vector::ZERO;
+        let level = |index| ObjectId(index);
+        let key = |actor| SweepKey83::new(zero, zero, 17.0, 38.0, Some(actor));
+        let hit = |actor| MoveHit { actor: Some(actor), ..MoveHit::NONE };
+        let (a, b, c) = (level(1), level(2), level(3));
+        // The level is part of equality, but intentionally absent from the hash.
+        assert_eq!(key(a).slot(), key(b).slot());
+        let mut cache = Sweeps83::default();
+        assert!(cache.lookup(&key(a)).is_none());
+        cache.record(key(a), hit(a));
+        cache.record(key(b), hit(b));
+        assert!(cache.lookup(&key(c)).is_none());
+        assert_eq!(cache.lookup(&key(a)).unwrap().actor, Some(a));
+        cache.record(key(c), hit(c));
+        assert!(cache.lookup(&key(b)).is_none());
+        assert_eq!(cache.lookup(&key(c)).unwrap().actor, Some(c));
+        assert_eq!(cache.lookup(&key(a)).unwrap().actor, Some(a));
+        let negative_zero = SweepKey83::new(Vector::new(-0.0, 0.0, 0.0), zero, 17.0, 38.0, Some(a));
+        assert!(cache.lookup(&negative_zero).is_none());
     }
 }

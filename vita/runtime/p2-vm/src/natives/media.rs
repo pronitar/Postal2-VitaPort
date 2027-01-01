@@ -5,7 +5,7 @@ use super::{AUDIO_DEFAULT_RADIUS, bool_arg, float_arg, given, int_arg, object_ar
 pub(super) fn sound_native<L: LoaderRef>(vm: &mut Vm<L>, native: Native, this: Option<ObjectId>, args: &[Value]) -> Result<Option<Value>, Error> {
     let value = match native {
         Native::PlaySound | Native::PlayOwnedSound => {
-            play_sound(vm, this, args);
+            play_sound(vm, this, args, native == Native::PlaySound);
             return Ok(None);
         }
         Native::ClientHearSound => {
@@ -72,7 +72,7 @@ pub(super) fn presentation_native<L: LoaderRef>(vm: &mut Vm<L>, native: Native, 
     Ok(Some(value))
 }
 
-fn play_sound<L: LoaderRef>(vm: &mut Vm<L>, this: Option<ObjectId>, args: &[Value]) {
+fn play_sound<L: LoaderRef>(vm: &mut Vm<L>, this: Option<ObjectId>, args: &[Value], check_hearing: bool) {
     let Some(&Value::Object(Some(sound))) = args.first() else { return };
     // PlaySound delivers to listeners present at the time of the call.
     // BeginPlay precedes login, so its one-shots must not play after login.
@@ -97,6 +97,11 @@ fn play_sound<L: LoaderRef>(vm: &mut Vm<L>, this: Option<ObjectId>, args: &[Valu
     let slot = if given(args, 1) { int_arg(args, 1) as u8 } else { 1 };
     let attenuate = !given(args, 6) || bool_arg(args, 6);
     let played = PlayedSound { actor: this, matinee: vm.is_matinee_sound96(this), sound: vm.store.object(sound).path.clone(), slot, volume, radius, pitch, attenuate, no_override: given(args, 3) && bool_arg(args, 3), allow_pause: !given(args, 7) || bool_arg(args, 7), occlusion: crate::ESoundOcclusion::of(vm, this), flashbang: None, location: None, max_priority: false };
+    if check_hearing && !vm.cinematic_hears_npc020(&played) {
+        #[cfg(not(target_os = "vita"))]
+        println!("HEAR020 outside hearing radius {}", played.sound);
+        return;
+    }
     vm.subtitle_insert_sound(played.actor, &played.sound,Some(sound));
     vm.host.commands.push(HostCommand::Sound(played));
 }

@@ -51,12 +51,38 @@ static const vita2d_texture_vertex *stretch42(unsigned mat,unsigned start,unsign
     stretch_left42-=n;
     return dst;
 }
-static unsigned outdoor_light415(int page){
-    if(daylight48 || page<0)return 0;
-    if(page==3||page==4)return 2;
-    if(page==5||page==6||page==11||page==27)return 3;
-    if(page<=2||page==10||(page>=15&&page<=25)||page==28)return 1;
-    return 0;
+static uint8_t ambient_batch0112[MAX_BATCHES];
+static uint32_t ambient_palette0112[256];
+static unsigned ambient_generation0112;
+typedef uint32_t (*Ambient0112)(const void *,float,float,float);
+void scene_ambient0112(const void *game,Ambient0112 ambient){
+    ambient_generation0112=generation414;
+    memset(ambient_batch0112,0,ng*sizeof ambient_batch0112[0]);
+    unsigned colors=10;
+    for(unsigned i=0;i<ng;i++){
+        const Batch *b=groups+i;
+        if(shade42[i]>=3 || terrain65[b->mat] || leaf_mask24[b->mat] ||
+           (illum57[i]&0xe000u)==0xa000u || (illum57[i]&0xc000u)==0xc000u)continue;
+        const Vec3 p=b->mid;
+        const uint32_t rgb=ambient(game,p.x,p.y,p.z);
+        if(!rgb)continue;
+        const uint32_t base=rgb|0xff000000u;
+        unsigned at=10;
+        while(at<colors&&ambient_palette0112[at]!=base)at+=3;
+        if(at==colors){
+            if(colors+3>256)continue;
+            ambient_palette0112[at]=base;
+            for(unsigned shade=1;shade<3;shade++){
+                const unsigned weight=255u-24u*shade;
+                uint32_t tint=0xff000000u;
+                for(unsigned channel=0;channel<24;channel+=8)
+                    tint|=((((base>>channel)&255u)*weight+127u)/255u)<<channel;
+                ambient_palette0112[at+shade]=tint;
+            }
+            colors+=3;
+        }
+        ambient_batch0112[i]=(uint8_t)(at+shade42[i]);
+    }
 }
 extern void begin_opaque66(void);
 extern void opaque_draw66(const vita2d_texture *,const vita2d_texture_vertex *,unsigned,unsigned);
@@ -73,22 +99,30 @@ static inline unsigned shade80(unsigned mat,unsigned packed){
     static const unsigned daylight_palette48[]={0xffacc5e6u,0xff909db5u,0xff76839bu,
                                                0xff1d2834u,0xff444b8cu,0xff845dffu,
                                                0xff848376u,0xff5d6158u,0xff5b5955u,0xffffffffu};
-    // Warm daylight, dusk and overcast for previously untinted outdoor runs.
-    // Leave calibrated maps, interior grades and emissive colors untouched.
-    static const unsigned tint415[][3]={{0xffffffffu,0xffe6e3e1u,0xffc7c2bfu},
-        {0xffd5e5f3u,0xffc5ced8u,0xffaeb3bau},{0xffa9bfdcu,0xff99acc9u,0xff8796adu},
-        {0xffd3c7bcu,0xffbeb1a8u,0xffa59992u}};
-    const unsigned color=(horizon_bsp412==32054u && mat<1024 && landscape412[mat])?
+
+    const unsigned color=shade>=10?ambient_palette0112[shade]:(horizon_bsp412==32054u && mat<1024 && landscape412[mat])?
         0xffafbfd5u:
         daylight48 && horizon_bsp412==76612u && shade>=3 && shade<=5?bunker_tints419[shade-3]:
         daylight48?daylight_palette48[shade]:
-        shade<3?tint415[environment415][shade]:palette[shade];
+        palette[shade];
     return local_tint75(tint_lamps57(color,(packed>>8)&65535u),packed>>24);
 }
-static inline void flush25(unsigned mat,unsigned start,unsigned n,unsigned packed){
+static inline void flush25(unsigned mat,unsigned start,unsigned n,unsigned packed,unsigned light_first){
     if(n){
         if(terrain65[mat])sceGxmSetCullMode(vita2d_get_context(),SCE_GXM_CULL_CW);
-        opaque_draw66(tex[mat],stretch42(mat,start,n),3*n,shade80(mat,packed));
+        const unsigned lm=(packed>>8)&65535u;
+        const unsigned page=(lm&0xc000u)==0xc000u?(lm>>9)&31u:0;
+        const int exact=light_page_ready017(page);
+        const SceGxmTexture *light=exact?light_tex017+page-1:NULL;
+        const uint16_t *uv=exact?light_uv017+6u*light_first:NULL;
+        const unsigned flow=flow_idx016[mat];
+        if(flow && flow_visible016(flow,start,n,shade80(mat,packed),light,uv,packed>>24)){
+            draws25++;faces25+=n;
+        }else{
+            const vita2d_texture_vertex *vertices=stretch42(mat,start,n);
+            if(!exact || !draw_light017(terrain_texture0112(mat),light,vertices,uv,3*n,packed>>24))
+                opaque_draw66(terrain_texture0112(mat),vertices,3*n,shade80(mat,packed));
+        }
         if(terrain65[mat])sceGxmSetCullMode(vita2d_get_context(),SCE_GXM_CULL_NONE);
         draws25++;faces25+=n;
     }
@@ -132,10 +166,11 @@ static int cull_thread80(SceSize size,void *arg){
     for(;;){
         if(sceKernelWaitSema(cull80.request,1,NULL)<0)break;
         if(__atomic_load_n(&cull80_stop91,__ATOMIC_ACQUIRE))break;
-        if(__atomic_load_n(&cull80.state,__ATOMIC_ACQUIRE)!=1)continue;
+        if(!sched015_change(&cull80.state,SCHED015_QUEUED,SCHED015_RUNNING))continue;
         cull80.n=gather80(&cull80.view,cull80.ids);
-        __atomic_store_n(&cull80.state,2,__ATOMIC_RELEASE);
+        sched015_release(&cull80.state,SCHED015_READY);
     }
+    sched015_release(&cull80.state,SCHED015_STOPPED);
     return 0;
 }
 static int init80(void){
@@ -144,10 +179,8 @@ static int init80(void){
     int sem=sceKernelCreateSema("P2CullJob80",0,0,1,NULL);
     if(sem<0)return 0;
     cull80.request=sem;
-    int tid=sceKernelCreateThread("P2Visibility80",cull_thread80,0x10000110,64*1024,0,
-           SCE_KERNEL_CPU_MASK_USER_1|SCE_KERNEL_CPU_MASK_USER_2,NULL);
-    if(tid<0||sceKernelStartThread(tid,0,NULL)<0){
-        if(tid>=0)sceKernelDeleteThread(tid);
+    int tid=sched015_new_thread("P2Visibility80",cull_thread80,64*1024,SCHED015_BASE,&cull_mask015);
+    if(tid<0){
         sceKernelDeleteSema(sem);cull80.request=-1;
         runtime_console_line("CULL80 serial");return 0;
     }
@@ -155,22 +188,40 @@ static int init80(void){
 }
 static void queue80(View414 view){
     if(ng<256||!generation414||!memcmp(&view,&previous_view414,sizeof view))return;
-    if(__atomic_load_n(&cull80.state,__ATOMIC_ACQUIRE)==1){cull80.skipped++;return;}
-    if(!init80())return;
+    const unsigned state=sched015_state(&cull80.state);
+    if(sched015_busy(state)){
+        ++cull_work015.busy;++cull80.skipped;return;
+    }
+    if(state==SCHED015_STOPPED||!init80())return;
+    sched015_cull_affinity(cull80.thread);
     if(cull80.serial!=generation414){
         for(unsigned i=0;i<ng;i++)cull80.batch[i]=(Bounds45){groups[i].mid,groups[i].half};
         memcpy(cull80.block,bounds45,((ng+BLOCK45-1)/BLOCK45)*sizeof(Bounds45));
         cull80.serial=generation414;
     }
     cull80.view=view;
-    __atomic_store_n(&cull80.state,1,__ATOMIC_RELEASE);
-    if(sceKernelSignalSema(cull80.request,1)<0){__atomic_store_n(&cull80.state,0,__ATOMIC_RELEASE);return;}
-    ++cull80.submitted;
+    if(!sched015_submit(&cull80.state,state,cull80.request))return;
+    ++cull_work015.sent;++cull80.submitted;
 }
 static int ready80(const View414 *v){
-    if(__atomic_load_n(&cull80.state,__ATOMIC_ACQUIRE)!=2||memcmp(&cull80.view,v,sizeof *v)){
+    const unsigned state=sched015_state(&cull80.state);
+    const int exact=(state==SCHED015_READY||sched015_busy(state))&&
+        !memcmp(&cull80.view,v,sizeof *v);
+    if(state!=SCHED015_READY||!exact){
+        if(exact&&sched015_busy(state)){
+            ++cull_work015.late;
+            /* The renderer is already doing the same work. Withdraw the
+               request only if the worker has not claimed it. */
+            sched015_change(&cull80.state,SCHED015_QUEUED,SCHED015_IDLE);
+        }
+#if P2_DEV29
+        if(!exact&&(sched015_busy(state)||state==SCHED015_READY))++cull_work015.stale;
+#endif
         ++cull80.late;return 0;
     }
+#if P2_DEV29
+    ++cull_work015.used;
+#endif
     ++cull80.used;
     return 1;
 }
@@ -178,14 +229,14 @@ static int ready80(const View414 *v){
 
 #include "shop-4.16.h"
 static unsigned draw_level25(Vec3 eye,Vec3 f,Vec3 right,Vec3 up,float a,float level_far){
-    stretch_begin42();begin_opaque66();
+    flow_begin016();stretch_begin42();begin_opaque66();
     const View414 view={eye,f,right,up,a,level_far,generation414,ng};
     const int reuse=!memcmp(&view,&previous_view414,sizeof view);
     const Shop416 shop=shop_view416(eye,!reuse && road_map48 && !leaf_mask24[14] && !leaf_mask24[37] && !leaf_mask24[52]);
     if(!reuse){previous_view414=view;listed414=0;}
     const Plane25 planes[5]={side25(f,right,0),side25(f,right,-1),side25(f,right,1),side25(f,up,-a),side25(f,up,a)};
     const int road=road_map48 && level_far>8500.f;
-    unsigned count=0,start=0,mat=0,span=0,shade=0;
+    unsigned count=0,start=0,mat=0,span=0,shade=0,light_start=0;
     const int prepared80=!reuse&&ready80(&view);
     const unsigned limit=reuse?listed414:prepared80?cull80.n:ng;
     for(unsigned k=0;k<limit;k++){
@@ -234,20 +285,23 @@ static unsigned draw_level25(Vec3 eye,Vec3 f,Vec3 right,Vec3 up,float a,float le
             draws25++;faces25+=b->n;
             continue;
         }
-        unsigned lit=shade42[i]|((illum57[i]&65535u)<<8);
+        const unsigned light=terrain65[b->mat]?0:illum57[i];
+        const int exact=(light&0xc000u)==0xc000u && light_page_ready017((light>>9)&31u);
+        unsigned lit=(terrain65[b->mat] || (light&0xe000u)==0xa000u || (light&0xc000u)==0xc000u?0:(ambient_generation0112==generation414 && ambient_batch0112[i]?ambient_batch0112[i]:shade42[i]))|(light<<8);
+        const unsigned compare_mask=exact?~(511u<<8):~0u;
         if(count75)lit|=irradiance75(b)<<24;
-        if(!span || shade!=lit || mat!=b->mat || start+span!=b->first || span+b->n>1365 || (nslab600>1 && (start>>FACE_SHIFT600)!=(b->first>>FACE_SHIFT600))){
-            if(span && shade==lit && mat==b->mat && !terrain65[mat] && !stretch_left42
+        if(!span || ((shade^lit)&compare_mask) || mat!=b->mat || start+span!=b->first || span+b->n>1365 || (nslab600>1 && (start>>FACE_SHIFT600)!=(b->first>>FACE_SHIFT600))){
+            if(span && !exact && shade==lit && mat==b->mat && !terrain65[mat] && !stretch_left42 && !flow_idx016[mat]
                 && b->first>start+span && span+b->n<=256 && b->first-start+b->n<21845
                 && (nslab600<=1||(start>>FACE_SHIFT600)==((b->first+b->n-1)>>FACE_SHIFT600))
-                && opaque_pair80(tex[mat],face600(start),3*span,3*(b->first-start),3*b->n,shade80(mat,shade))){
+                && opaque_pair80(terrain_texture0112(mat),face600(start),3*span,3*(b->first-start),3*b->n,shade80(mat,shade))){
                 draws25++;faces25+=span+b->n;++merged80;span=0;continue;
             }
-            flush25(mat,start,span,shade);shade=lit;start=b->first;mat=b->mat;span=0;
+            flush25(mat,start,span,shade,light_start);shade=lit;start=b->first;mat=b->mat;span=0;light_start=light_first017[i];
         }
         span+=b->n;
     }
-    flush25(mat,start,span,shade);
+    flush25(mat,start,span,shade,light_start);
     end_opaque66(report66);
     return count;
 }

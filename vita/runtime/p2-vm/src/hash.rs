@@ -74,7 +74,10 @@ pub(crate) struct CollisionHash {
     // Snapshot IDs only. Respect changes to either layer, including ID reuse.
     all87: [(u64,[i32;4],Vec<Entry>);32],
     revision87: u64,
-    hot80:[(u64,[i32;4],Vec<Entry>);16],
+    hot80:[(u64,[i32;4],Vec<Entry>);32],
+    // Each event records which cells lost or gained entries. Bound the work
+    // of checking a stale list even during full-crowd relocation.
+    changes012: [Option<Place>; 8],
     static_world: Grid,
     placed: FxHashMap<ObjectId, (Layer, Place)>,
     stamps: Vec<u32>,
@@ -132,6 +135,27 @@ impl CollisionHash {
         }
     }
 
+    #[inline]
+    fn touched012(&mut self, place: Place) {
+        self.revision80 = self.revision80.wrapping_add(1);
+        if self.revision80 == 0 { self.hot80 = Default::default(); }
+        self.changes012[(self.revision80 & 7) as usize] = Some(place);
+    }
+
+    #[inline]
+    fn unchanged012(&self, stamp: u64, [x0,x1,y0,y1]: [i32;4]) -> bool {
+        if stamp == 0 || self.revision80.wrapping_sub(stamp) > 8 { return false; }
+        let mut s = stamp;
+        while s != self.revision80 {
+            s += 1;
+            match self.changes012[(s & 7) as usize] {
+                Some(Place::Cells([a,b,c,d])) if b<x0 || x1<a || d<y0 || y1<c => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn insert(&mut self, actor: ObjectId, location: Vector, radius: f32, layer: Layer) -> bool {
         let place = place_of(location, radius);
         if self.placed.get(&actor) == Some(&(layer, place)) {
@@ -140,7 +164,7 @@ impl CollisionHash {
         self.remove(actor);
         self.revision87 = self.revision87.wrapping_add(1);
         if self.revision87 == 0 { self.all87 = Default::default(); }
-        if layer==Layer::Traced{self.revision80=self.revision80.wrapping_add(1);}
+        if layer==Layer::Traced{self.touched012(place);}
         self.grid(layer).add(actor, place);
         self.placed.insert(actor, (layer, place));
         true
@@ -150,7 +174,7 @@ impl CollisionHash {
         let Some((layer, place)) = self.placed.remove(&actor) else { return };
         self.revision87 = self.revision87.wrapping_add(1);
         if self.revision87 == 0 { self.all87 = Default::default(); }
-        if layer==Layer::Traced{self.revision80=self.revision80.wrapping_add(1);}
+        if layer==Layer::Traced{self.touched012(place);}
         self.grid(layer).take(actor, place);
     }
 
@@ -196,6 +220,7 @@ impl CollisionHash {
             };
             let mut found = self.spare.pop().unwrap_or_default();
             found.extend(self.placed.iter().filter(|(_, place)| overlaps(place)).map(|(&actor, _)| Entry { actor }));
+            if gather==Gather::Traced {found.sort_unstable_by_key(|e|e.actor);}
             return found;
         }
         let key=[x0,x1,y0,y1];
@@ -223,20 +248,29 @@ impl CollisionHash {
             }
             return out;
         }
-        if gather==Gather::Traced && cells<=20 && self.revision80!=0{
-            let i=((x0 as usize).wrapping_mul(13) ^ y0 as usize)&15;
-            let (stamp,area,prev)=&self.hot80[i];
-            if *stamp==self.revision80 && key==*area{
-                let mut out=self.spare.pop().unwrap_or_default();
-                out.extend_from_slice(prev);
-                return out
+        if gather==Gather::Traced {
+            if cells<=20 && self.revision80!=0 {
+                let slot = ((x0 as usize).wrapping_mul(13) ^ y0 as usize
+                    ^ (x1.wrapping_sub(x0) as usize).wrapping_mul(7)
+                    ^ (y1.wrapping_sub(y0) as usize).wrapping_mul(3)) & 31;
+                let (stamp,area,prev)=&self.hot80[slot];
+                if key==*area && self.unchanged012(*stamp,key) {
+                    let mut out=self.spare.pop().unwrap_or_default();
+                    out.extend_from_slice(prev);
+                    self.hot80[slot].0=self.revision80;
+                    return out;
+                }
+                let mut out=self.gather(place_cells(key),gather);
+                out.sort_unstable_by_key(|e|e.actor);
+                if out.len()<=128 {
+                    let (stamp,area,prev)=&mut self.hot80[slot];
+                    *stamp=self.revision80;*area=key;prev.clear();prev.extend_from_slice(&out);
+                }
+                return out;
             }
-            let out=self.gather(place_cells(key),gather);
-            if out.len()<=128{
-                let (stamp,area,prev)=&mut self.hot80[i];
-                *stamp=self.revision80;*area=key;prev.clear();prev.extend_from_slice(&out);
-            }
-            return out
+            let mut out=self.gather(place_cells(key),gather);
+            out.sort_unstable_by_key(|e|e.actor);
+            return out;
         }
         self.gather(place_cells(key),gather)
     }
@@ -335,7 +369,8 @@ impl<L: LoaderRef> Vm<L> {
         let count = found.len();
 
         found.retain(|e| !self.world.is_static(e.actor) && self.store.flag_of(e.actor, Prop::bBlockNonZeroExtentTraces));
-        found.sort_unstable_by_key(|e| e.actor);
+        // Gather::Traced is already sorted. The live filter is stable.
+        if layer==Gather::All {found.sort_unstable_by_key(|e|e.actor);}
 
         (found, count)
     }
