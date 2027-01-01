@@ -13,7 +13,7 @@ An unofficial PlayStation Vita port of POSTAL 2 with controls and an interface a
 
 ## What changed since v0.1.3
 
-Since v0.1.3, we’ve updated lighting and terrain, restored road markings and missing scenery, and fixed object behavior after explosions, several scripted events, and cutscene audio. We’ve also updated the save list and expanded the stick sensitivity range. Heavy fights can still cause frame-rate drops.
+Since v0.1.3, I’ve updated lighting and terrain, restored road markings and missing scenery, and fixed object behavior after explosions, several scripted events, and cutscene audio. I’ve also updated the save list and expanded the stick sensitivity range.
 
 ## Installation
 
